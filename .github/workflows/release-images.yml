@@ -48,6 +48,9 @@ permissions:
   contents: read
   packages: write
 
+env:
+  SFU_IMAGE: ghcr.io/frizzonje/relay-sfu
+
 # Два релиза подряд не гоняют друг друга за `:latest`: конвейер сериализуется,
 # и первый до конца доезжает, прежде чем начнётся второй (cancel-in-progress
 # здесь навредил бы — прерванный релиз остаётся наполовину опубликованным).
@@ -202,7 +205,7 @@ jobs:
           # proxy to api. A fixed pause was either too long on every green run
           # or too short on the one slow one, and the slow one looked like a
           # broken test.
-          for i in $(seq 60); do
+          for _ in $(seq 60); do
             if docker exec relay-caddy-1 wget --no-check-certificate -qO- \
                  https://relay.test/api/health >/dev/null 2>&1; then
               exit 0
@@ -224,39 +227,66 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.yml -f infra/docker-compose.e2e.yml down -v
 
-  # Единственный образ, который в этом конвейере иначе уехал бы ни разу не
-  # запущенным. api и web гоняет e2e выше; sfu стоит за профилем compose, и
-  # его не поднимает ни e2e, ни что-либо ещё — при этом он один запускает
-  # нативный бинарник (воркер mediasoup) из-под непривилегированного
-  # пользователя, пара, ломающаяся молча (audit S6). Та же проверка есть в CI
-  # веток, но по тегу CI не бежит, а публикует именно этот файл.
-  #
-  # Зависимостей нет намеренно: джоба идёт параллельно gate и e2e и потому
-  # ничего не добавляет ко времени релиза — его длина по-прежнему gate + e2e.
+  # Без готового воркера mediasoup компилирует C++ из исходников, что под
+  # QEMU занимает часы. Собираем и запускаем каждую платформу на родном CPU.
+  # В GHCR пока отправляем только по digest, без тега версии. После всех
+  # проверок publish-sfu объединит ровно те образы, которые здесь запускались.
   sfu-smoke:
-    name: sfu image boots
-    runs-on: ubuntu-latest
+    name: sfu image boots (${{ matrix.arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Build sfu image
-        run: docker build -f apps/sfu/Dockerfile -t relay-sfu:release .
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push SFU by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/sfu/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          build-args: RELAY_VERSION=${{ needs.meta.outputs.version }}
+          outputs: type=image,name=${{ env.SFU_IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Smoke-run it
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker run -d --name sfu-smoke -e SFU_SECRET=smoke -p 3100:3100 relay-sfu:release
-          for i in $(seq 30); do
-            if curl -fsS http://localhost:3100/health; then echo; break; fi
-            if [ "$i" = 30 ]; then echo "sfu did not answer /health"; docker logs sfu-smoke; exit 1; fi
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker run -d --name sfu-smoke -e SFU_SECRET=smoke -p 127.0.0.1:3100:3100 "$SFU_IMAGE@$DIGEST"
+          trap 'docker logs sfu-smoke; docker rm -f sfu-smoke' EXIT
+          for _ in $(seq 30); do
+            if curl -fsS http://127.0.0.1:3100/health; then
+              test "$(docker exec sfu-smoke stat -c %U /proc/1)" = node
+              printf '%s\n' "$DIGEST" > digest.txt
+              exit 0
+            fi
             sleep 1
           done
-          # The owner of /proc/1 is the user the service actually runs as —
-          # `id` inside exec would only echo the image's USER back at us.
-          test "$(docker exec sfu-smoke stat -c %U /proc/1)" = node
-          docker rm -f sfu-smoke
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sfu-${{ matrix.arch }}-digest
+          path: digest.txt
+          if-no-files-found: error
+          overwrite: true
 
-  # Публикация — только под номером версии. `:latest` здесь не проставляется
-  # вовсе: матрица пушит три образа независимо, и падение третьего после двух
-  # успешных перевело бы живые инсталляции (`pull_policy: always`) на разъехавшийся
-  # набор служб. Перевод отложен в promote, до которого доходят только все трое.
   # Инсталлятор и CLI не попадают ни в один образ — они скачиваются с этого
   # самого тега. Значит, тег со сломанным `relay update` ломает обновление всем,
   # у кого оно уже настроено, и никакая проверка образов этого не поймает.
@@ -293,6 +323,35 @@ jobs:
           node-version: 22
       - run: pnpm audit --prod --audit-level=high
 
+  # Тег версии появляется только после всех проверок. Перевод :latest
+  # отложен до успешной публикации всех трёх служб.
+  publish-sfu:
+    name: publish SFU manifest
+    runs-on: ubuntu-latest
+    needs: [meta, gate, e2e, sfu-smoke, shell, audit]
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sfu-*-digest
+          path: digests
+      - name: Publish and inspect both architectures
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          amd64=$(cat digests/sfu-amd64-digest/digest.txt)
+          arm64=$(cat digests/sfu-arm64-digest/digest.txt)
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create --tag "$SFU_IMAGE:$VERSION" "$SFU_IMAGE@$amd64" "$SFU_IMAGE@$arm64"
+          docker buildx imagetools inspect --raw "$SFU_IMAGE:$VERSION" | jq -e \
+            '([.manifests[].platform | select(.os=="linux") | .architecture] | sort) == ["amd64","arm64"]'
+
   build:
     name: build · push (${{ matrix.app }})
     runs-on: ubuntu-latest
@@ -304,8 +363,6 @@ jobs:
             image: ghcr.io/frizzonje/relay-api
           - app: web
             image: ghcr.io/frizzonje/relay-web
-          - app: sfu
-            image: ghcr.io/frizzonje/relay-sfu
     steps:
       - uses: actions/checkout@v4
 
@@ -323,10 +380,6 @@ jobs:
         with:
           context: .
           file: apps/${{ matrix.app }}/Dockerfile
-          # arm64 собирается под QEMU. Для sfu это терпимо ровно потому, что
-          # mediasoup выкладывает готовый бинарник воркера и под arm64-glibc —
-          # если он когда-нибудь перестанет находиться, сборка уйдёт в C++ из
-          # исходников под эмуляцией (часы), и arm64 придётся отцепить.
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ matrix.image }}:${{ needs.meta.outputs.version }}
@@ -347,7 +400,7 @@ jobs:
   promote:
     name: move :latest
     runs-on: ubuntu-latest
-    needs: [meta, build]
+    needs: [meta, build, publish-sfu]
     if: needs.meta.outputs.latest == 'true'
     steps:
       - name: Log in to GHCR
@@ -363,7 +416,7 @@ jobs:
           for IMAGE in \
             ghcr.io/frizzonje/relay-api \
             ghcr.io/frizzonje/relay-web \
-            ghcr.io/frizzonje/relay-sfu
+            "$SFU_IMAGE"
           do
             docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$V"
             echo "$IMAGE:latest -> $V"
