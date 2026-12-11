@@ -164,6 +164,7 @@ describe('смена ника', () => {
 
 describe('имя устройства', () => {
   it('без navigator не падает', () => {
+    vi.stubGlobal('navigator', undefined);
     expect(describeDevice()).toBe('device');
   });
 
