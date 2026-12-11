@@ -7,6 +7,7 @@ import {
 import { loadClientId } from '@/lib/identity';
 import { decodeOrNull } from '@/lib/decode';
 import { loadUnlockTokens } from '@/lib/unlock-tokens';
+import { recordReportEvent } from './report-events';
 
 export type RelaySocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -71,6 +72,9 @@ export function getSocket(): RelaySocket {
         });
       },
     });
+    socket.on('connect', () => recordReportEvent('socket connected'));
+    socket.on('disconnect', () => recordReportEvent('socket disconnected'));
+    socket.on('connect_error', () => recordReportEvent('socket connect error'));
   }
   return socket;
 }

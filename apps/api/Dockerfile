@@ -1,5 +1,5 @@
 # ── Stage 1: установка зависимостей (dev+prod, нужны для tsc) ────────────────
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 WORKDIR /mono
 RUN corepack enable && corepack prepare pnpm@9.12.0 --activate
 # Сначала только манифесты — слой кэшируется, пока package.json не менялись.
@@ -24,7 +24,7 @@ COPY --from=builder /mono/packages/shared/dist ./packages/shared/dist
 RUN pnpm deploy --filter @relay/api --prod /deploy
 
 # ── Stage 4: минимальный runtime ─────────────────────────────────────────────
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 WORKDIR /app
 # Номер релиза, под которым собран образ: релизный workflow передаёт тег,
 # сборка из исходников оставляет пустым. Пустое значение — честный ответ

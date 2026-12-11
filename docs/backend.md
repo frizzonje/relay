@@ -48,6 +48,7 @@ apps/api/src/
 | [`identity/devices.controller.ts`](../apps/api/src/identity/devices.controller.ts) | `/api/identity/devices`, `devices/revoke`, `pair/*` |
 | [`identity/owner.controller.ts`](../apps/api/src/identity/owner.controller.ts) | `/api/identity/owner`, `owner/claim` |
 | [`config.controller.ts`](../apps/api/src/config.controller.ts) | `GET /api/config` |
+| [`bug-reports.controller.ts`](../apps/api/src/bug-reports.controller.ts) | `POST /api/bug-reports` |
 | [`upload.controller.ts`](../apps/api/src/uploads/upload.controller.ts) | `POST /api/upload` |
 | [`metrics.controller.ts`](../apps/api/src/metrics.controller.ts) | `GET /api/metrics` |
 | [`health.controller.ts`](../apps/api/src/health.controller.ts) | `GET /api/health` |

@@ -322,7 +322,7 @@ if [ -n "$RELEASE" ] && fetch_stack "v${RELEASE}" "$STAGE"; then
 else
   # No releases yet, GitHub unreachable, or a tag too old to carry these files
   # — fall back to the branch, and then `:latest` is the honest pin for it.
-  rm -f "$STAGE"/*
+  rm -f "${STAGE:?}"/*
   fetch_stack "$RELAY_REF" "$STAGE" || die "Failed to download the stack files."
   RELAY_VERSION="latest"
   if [ -n "$RELEASE" ]; then

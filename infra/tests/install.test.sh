@@ -7,9 +7,9 @@ REPO_ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); printf '  ok   %s\n' "$1"
   else FAIL=$((FAIL+1)); printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' "$1" "$2" "$3"; fi; }
-has() { if echo "$3" | grep -qF "$2"; then PASS=$((PASS+1)); printf '  ok   %s\n' "$1"
+has() { if grep -qF "$2" <<< "$3"; then PASS=$((PASS+1)); printf '  ok   %s\n' "$1"
   else FAIL=$((FAIL+1)); printf '  FAIL %s (missing: %s)\n' "$1" "$2"; fi; }
-hasnt() { if echo "$3" | grep -qF "$2"; then FAIL=$((FAIL+1)); printf '  FAIL %s (present: %s)\n' "$1" "$2"
+hasnt() { if grep -qF "$2" <<< "$3"; then FAIL=$((FAIL+1)); printf '  FAIL %s (present: %s)\n' "$1" "$2"
   else PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; fi; }
 
 INNER_SH="$(mktemp)"

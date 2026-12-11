@@ -12,6 +12,7 @@ import { PruneService } from './identity/prune.service';
 import { ReadsService } from './identity/reads.service';
 import { RolesService } from './identity/roles.service';
 import { ConfigController } from './config.controller';
+import { BugReportsController } from './bug-reports.controller';
 import { HealthController } from './health.controller';
 import { MetricsController } from './metrics.controller';
 import { UploadController } from './uploads/upload.controller';
@@ -47,6 +48,7 @@ export class AppModule {
         DevicesController,
         OwnerController,
         ConfigController,
+        BugReportsController,
         HealthController,
         MetricsController,
         UploadController,

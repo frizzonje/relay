@@ -23,6 +23,7 @@ import { defaults, settingSpec, type SettingValue, type SettingsSnapshot } from 
  */
 
 interface ConfigState {
+  bugReportsEnabled: boolean;
   /** Действующие значения. Ключи — из каталога `@relay/shared`. */
   settings: SettingsSnapshot;
   /** Снимок приехал (http или сокет). Пустой ответ ничего не меняет. */
@@ -30,6 +31,7 @@ interface ConfigState {
 }
 
 export const useConfigStore = create<ConfigState>((set) => ({
+  bugReportsEnabled: false,
   settings: defaults(),
   apply: (snapshot) => {
     if (!snapshot || typeof snapshot !== 'object') return;

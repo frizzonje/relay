@@ -117,6 +117,7 @@ export class ConfigController {
       // нужен тому, кто уже вошёл (свериться с клиентом), и не нужен
       // никому снаружи — раздавать его всем подряд незачем.
       version: serverVersion(),
+      bugReportsEnabled: !!process.env.BUG_REPORT_GITHUB_TOKEN?.trim(),
       // Настройки инсталляции — тем же ответом, что и ICE.
       //
       // Снимок — `snapshot()`, то есть помеченное в каталоге как нужное

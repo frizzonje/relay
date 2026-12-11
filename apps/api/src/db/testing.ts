@@ -19,7 +19,7 @@ const HOWTO =
   '    docker compose -f infra/docker-compose.dev.yml up -d db\n' +
   '    docker run --rm --network relay-dev_default -v "$PWD":/mono -w /mono \\\n' +
   '      -e TEST_DATABASE_URL=postgresql://relay:relay@db:5432/relay_test \\\n' +
-  '      node:20-alpine sh -c "corepack enable && pnpm --filter @relay/api test"';
+  '      node:22-alpine sh -c "corepack enable && pnpm --filter @relay/api test"';
 
 let shared: Promise<DataSource> | undefined;
 

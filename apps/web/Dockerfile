@@ -1,5 +1,5 @@
 # ── Stage 1: установка зависимостей ──────────────────────────────────────────
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 WORKDIR /mono
 RUN corepack enable && corepack prepare pnpm@9.12.0 --activate
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json ./
@@ -22,7 +22,7 @@ RUN pnpm --filter @relay/web build
 # ── Stage 3: минимальный runtime (Next standalone) ────────────────────────────
 # standalone зеркалит структуру монорепо: server.js лежит внутри apps/web/.
 # Статику и public кладём рядом с server.js — туда, где он их ожидает.
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
 COPY --from=builder /mono/apps/web/.next/standalone ./

@@ -1,6 +1,6 @@
 {
   "name": "@relay/sfu",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "NestJS + mediasoup: медиасервер (SFU) для голосовых каналов relay",
   "scripts": {
@@ -17,7 +17,7 @@
     "@nestjs/platform-socket.io": "^11.1.28",
     "@nestjs/websockets": "^11.1.28",
     "@relay/shared": "workspace:*",
-    "mediasoup": "^3.22.0",
+    "mediasoup": "^3.34.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "socket.io": "^4.7.5"

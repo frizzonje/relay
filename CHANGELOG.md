@@ -5,6 +5,14 @@ it: every entry says what changes on your machine and for the people using it.
 Releases before 1.0.0 are on the [releases page](https://github.com/frizzonje/relay/releases) —
 reconstructing notes for them after the fact would be invention, not history.
 
+## 2.2.0 — 2026-12-11
+
+- **Report a bug from Relay.** Configure `BUG_REPORT_GITHUB_TOKEN` on a trusted
+  installation to let users file public GitHub issues from the server rail.
+  Users can preview and optionally attach a short list of connection events.
+- Updated the production dependencies and moved the server images to Node.js
+  22. The SFU image can build its worker when the prebuilt binary is unavailable.
+
 ## 2.1.0 — 2026-10-12
 
 Nothing to do on your side: no database changes, no new ports, no new `.env`

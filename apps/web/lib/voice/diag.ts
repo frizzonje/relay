@@ -1,6 +1,7 @@
 'use client';
 
 import { getSocket } from '@/lib/socket';
+import { recordReportEvent } from '@/lib/report-events';
 
 /**
  * Веха звонка — в консоль и в серверный лог (`voice-diag`). Ключевые решения
@@ -13,6 +14,7 @@ import { getSocket } from '@/lib/socket';
  * в дирижёре, к нему тянулся бы каждый.
  */
 export function diag(event: string, detail?: string) {
+  recordReportEvent(event);
   console.info(`[voice] ${event}${detail ? ` — ${detail}` : ''}`);
   try {
     getSocket().emit('voice-diag', { event, ...(detail ? { detail } : {}) });
