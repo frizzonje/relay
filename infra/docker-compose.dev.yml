@@ -74,6 +74,7 @@ services:
       - UPLOAD_DIR=/app/apps/api/uploads
       - DATABASE_URL=${DATABASE_URL:-postgresql://relay:relay@db:5432/relay}
       - RETENTION_DAYS=${RETENTION_DAYS:-14}
+      - BUG_REPORT_GITHUB_TOKEN=${BUG_REPORT_GITHUB_TOKEN:-}
       - SITE_PASSWORD=${SITE_PASSWORD:-}
       - SERVER_HOST=${SERVER_HOST:-localhost}
       - STUN_URLS=${STUN_URLS:-}

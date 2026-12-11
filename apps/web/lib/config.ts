@@ -58,6 +58,7 @@ function fetchConfig(): Promise<ConfigResponse> {
       // отдельно от сокета: конфиг спрашивают раньше, чем поднимется сокет, — а
       // у гостя по инвайту это и вовсе первое, что он узнаёт об инсталляции.
       useConfigStore.getState().apply(data.settings);
+      useConfigStore.setState({ bugReportsEnabled: data.bugReportsEnabled === true });
       iceValidUntil = typeof data.iceExpiresAt === 'number' ? data.iceExpiresAt : Infinity;
       fetchedAt = Date.now() / 1000;
       return data;
@@ -74,7 +75,7 @@ function fetchConfig(): Promise<ConfigResponse> {
     });
 }
 
-function getConfig(): Promise<ConfigResponse> {
+export function getConfig(): Promise<ConfigResponse> {
   // Кэш на сессию — но у сессии теперь есть срок годности: учётки для TURN
   // выдаются на сутки и на каждого свои. Вкладка, открытая со вчера, иначе
   // звонила бы с просроченной парой — и не «с ошибкой», а молча мимо

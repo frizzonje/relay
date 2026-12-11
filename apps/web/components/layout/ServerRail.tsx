@@ -19,6 +19,9 @@ import { RemoveHostDialog } from '@/components/layout/RemoveHostDialog';
 import { CreateServerDialog } from '@/components/servers/CreateServerDialog';
 import { UnlockServerDialog } from '@/components/servers/UnlockServerDialog';
 import { SettingsDialog } from '@/components/settings/SettingsDialog';
+import { BugReportDialog } from '@/components/layout/BugReportDialog';
+import { getConfig } from '@/lib/config';
+import { useConfigStore } from '@/stores/config';
 import { useT } from '@/lib/i18n';
 
 /**
@@ -121,6 +124,16 @@ function RailTooltip({ label, serverId }: { label: string; serverId?: string }) 
   );
 }
 
+/** Подсказка выходит за край прокручиваемого списка. Координаты нужны только
+ * наведённой плашке, в том числе когда список прокручивается под курсором. */
+function positionListTooltip(list: HTMLDivElement) {
+  const item = list.querySelector(':scope > :hover');
+  if (!item) return;
+  const rect = item.getBoundingClientRect();
+  list.style.setProperty('--tooltip-left', `${rect.right}px`);
+  list.style.setProperty('--tooltip-top', `${rect.top + rect.height / 2}px`);
+}
+
 /**
  * Рейка «серверов» (гильдий) слева. Главный — relay, ниже — серверы, созданные
  * участниками (эмодзи/инициалы на градиенте). Клик переключает активный сервер
@@ -134,6 +147,11 @@ export function ServerRail() {
   const setActiveServer = useServersStore((s) => s.setActiveServer);
   const openUnlock = useServersStore((s) => s.openUnlock);
   const [createOpen, setCreateOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const reportsEnabled = useConfigStore((s) => s.bugReportsEnabled);
+  useEffect(() => {
+    void getConfig();
+  }, []);
   const [addHostOpen, setAddHostOpen] = useState(false);
   const [hostToRemove, setHostToRemove] = useState<RemoteHost | null>(null);
   // Настройки — в ui-сторе: их открывает и шестерёнка рейки, и ПКМ-меню.
@@ -165,92 +183,104 @@ export function ServerRail() {
   }
 
   return (
-    <nav
-      // Прокрутка только на телефоне. Серверов бывает полсотни (MAX_SERVERS), а
-      // высоты у телефона — на десяток: без неё нижние плашки, «создать сервер»
-      // и шестерёнка просто уезжали за нижний край экрана, и дотянуться до них
-      // было нечем. На десктопе прокрутку не включаем: `overflow-y` тянет за
-      // собой `overflow-x`, а вправо из рейки выезжает плашка с именем сервера
-      // — она бы обрезалась по ширине в 64 пикселя. На тач-экране этой плашки и
-      // так не бывает: она живёт на ховере.
-      className="panel panel-rail relative z-10 flex w-16 shrink-0 flex-col items-center gap-2 border-r border-line py-3 max-md:overflow-y-auto max-md:overscroll-contain"
-    >
-      {/* Главный сервер — relay: наш знак mesh-триады на чистой брендовой плашке */}
-      <div className="group/srv relative">
-        <Pill active={activeServerId === mainId} unread={mainUnread} />
-        <MentionBadge serverId={mainId} />
-        <button
-          onClick={() => setActiveServer(main?.id ?? MAIN_SERVER_ID)}
-          aria-label={main?.name ?? 'relay'}
-          className="relative grid h-12 w-12 place-items-center rounded-2xl bg-bg-elev ring-1 ring-inset ring-white/10 outline-none transition-[box-shadow,background-color] duration-200 hover:bg-bg-active hover:ring-white/15 focus-visible:ring-2 focus-visible:ring-line-strong"
-        >
-          <Logo size={28} animate nodeBg="var(--color-bg-elev)" />
-        </button>
-        <RailTooltip label={main?.name ?? 'relay'} serverId={main?.id ?? MAIN_SERVER_ID} />
-      </div>
+    <nav className="panel panel-rail relative z-10 flex min-h-0 w-16 shrink-0 flex-col items-center gap-2 border-r border-line pb-3">
+      <div
+        className="rail-list flex min-h-0 w-full flex-1 flex-col items-center gap-2 overflow-y-auto overscroll-contain pt-3 pb-1 [scrollbar-width:none] [&>*]:shrink-0 [&::-webkit-scrollbar]:hidden"
+        onPointerOver={(event) => positionListTooltip(event.currentTarget)}
+        onScroll={(event) => positionListTooltip(event.currentTarget)}
+      >
+        {/* Главный сервер — relay: наш знак mesh-триады на чистой брендовой плашке */}
+        <div className="group/srv relative">
+          <Pill active={activeServerId === mainId} unread={mainUnread} />
+          <MentionBadge serverId={mainId} />
+          <button
+            onClick={() => setActiveServer(main?.id ?? MAIN_SERVER_ID)}
+            aria-label={main?.name ?? 'relay'}
+            className="relative grid h-12 w-12 place-items-center rounded-2xl bg-bg-elev ring-1 ring-inset ring-white/10 outline-none transition-[box-shadow,background-color] duration-200 hover:bg-bg-active hover:ring-white/15 focus-visible:ring-2 focus-visible:ring-line-strong"
+          >
+            <Logo size={28} animate nodeBg="var(--color-bg-elev)" />
+          </button>
+          <RailTooltip label={main?.name ?? 'relay'} serverId={main?.id ?? MAIN_SERVER_ID} />
+        </div>
 
-      <span className="my-1 h-0.5 w-8 rounded-full bg-white/10" />
+        <span className="my-1 h-0.5 w-8 rounded-full bg-white/10" />
 
-      {/* Остальные серверы */}
-      {others.map((s) => (
-        <ServerIcon
-          key={s.id}
-          server={s}
-          active={activeServerId === s.id}
-          locked={!isServerUnlocked(s, unlockedIds)}
-          onClick={() => selectServer(s)}
-        />
-      ))}
-
-      {/* Создать новый сервер */}
-      <div className="group/srv relative">
-        <button
-          onClick={() => setCreateOpen(true)}
-          title={t('rail.server.create')}
-          aria-label={t('rail.server.create')}
-          className="group grid h-12 w-12 place-items-center rounded-[50%] bg-white/[0.04] text-text-muted outline-none transition-[background-color,border-radius,color] duration-200 hover:rounded-2xl hover:bg-ok/15 hover:text-ok focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-ok/60 active:scale-95"
-        >
-          {/* Пунктирное кольцо — «слот под новый сервер», гаснет при наведении */}
-          <span className="pointer-events-none absolute inset-1 rounded-[inherit] border border-dashed border-white/15 transition-opacity duration-200 group-hover:opacity-0" />
-          <Icon
-            name="plus"
-            className="text-[24px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.4)] transition-transform duration-300 group-hover:rotate-90 group-hover:scale-110"
+        {/* Остальные серверы */}
+        {others.map((s) => (
+          <ServerIcon
+            key={s.id}
+            server={s}
+            active={activeServerId === s.id}
+            locked={!isServerUnlocked(s, unlockedIds)}
+            onClick={() => selectServer(s)}
           />
-        </button>
-      </div>
+        ))}
 
-      {/* Другие хосты: чужие инсталляции relay вкладками. Клик — переход браузера
+        {/* Создать новый сервер */}
+        <div className="group/srv relative">
+          <button
+            onClick={() => setCreateOpen(true)}
+            title={t('rail.server.create')}
+            aria-label={t('rail.server.create')}
+            className="group grid h-12 w-12 place-items-center rounded-[50%] bg-white/[0.04] text-text-muted outline-none transition-[background-color,border-radius,color] duration-200 hover:rounded-2xl hover:bg-ok/15 hover:text-ok focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-ok/60 active:scale-95"
+          >
+            {/* Пунктирное кольцо — «слот под новый сервер», гаснет при наведении */}
+            <span className="pointer-events-none absolute inset-1 rounded-[inherit] border border-dashed border-white/15 transition-opacity duration-200 group-hover:opacity-0" />
+            <Icon
+              name="plus"
+              className="text-[24px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.4)] transition-transform duration-300 group-hover:rotate-90 group-hover:scale-110"
+            />
+          </button>
+        </div>
+
+        {/* Другие хосты: чужие инсталляции relay вкладками. Клик — переход браузера
           на тот origin (свой логин/кука у каждого). Секция видна, когда есть хоть
           один хост; «глобус-плюс» добавляет новый. */}
-      <span className="my-1 h-0.5 w-8 rounded-full bg-white/10" />
-      {hosts.map((h) => (
-        <HostIcon key={h.url} host={h} onRemove={() => setHostToRemove(h)} />
-      ))}
-      <div className="group/srv relative">
-        <button
-          onClick={() => setAddHostOpen(true)}
-          title={t('rail.host.add')}
-          aria-label={t('rail.host.add')}
-          className="group grid h-12 w-12 place-items-center rounded-[50%] bg-white/[0.04] text-text-muted outline-none transition-[background-color,border-radius,color] duration-200 hover:rounded-2xl hover:bg-accent/15 hover:text-text-header focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-accent/60 active:scale-95"
-        >
-          <span className="pointer-events-none absolute inset-1 rounded-[inherit] border border-dashed border-white/15 transition-opacity duration-200 group-hover:opacity-0" />
-          <Icon name="globe" className="text-[20px]" strokeWidth={1.8} />
-        </button>
-        <RailTooltip label={t('rail.host.add')} />
+        <span className="my-1 h-0.5 w-8 rounded-full bg-white/10" />
+        {hosts.map((h) => (
+          <HostIcon key={h.url} host={h} onRemove={() => setHostToRemove(h)} />
+        ))}
+        <div className="group/srv relative">
+          <button
+            onClick={() => setAddHostOpen(true)}
+            title={t('rail.host.add')}
+            aria-label={t('rail.host.add')}
+            className="group grid h-12 w-12 place-items-center rounded-[50%] bg-white/[0.04] text-text-muted outline-none transition-[background-color,border-radius,color] duration-200 hover:rounded-2xl hover:bg-accent/15 hover:text-text-header focus-visible:rounded-2xl focus-visible:ring-2 focus-visible:ring-accent/60 active:scale-95"
+          >
+            <span className="pointer-events-none absolute inset-1 rounded-[inherit] border border-dashed border-white/15 transition-opacity duration-200 group-hover:opacity-0" />
+            <Icon name="globe" className="text-[20px]" strokeWidth={1.8} />
+          </button>
+          <RailTooltip label={t('rail.host.add')} />
+        </div>
       </div>
-
-      {/* Настройки — внизу рейки */}
-      <div className="group/srv relative mt-auto">
-        <button
-          onClick={() => setSettingsOpen(true)}
-          title={t('rail.settings')}
-          aria-label={t('rail.settings')}
-          className="grid h-11 w-11 place-items-center rounded-[14px] text-text-muted outline-none transition-colors hover:bg-bg-hover hover:text-text-header focus-visible:ring-2 focus-visible:ring-line-strong"
-        >
-          <Icon name="settings" className="text-[20px]" strokeWidth={1.8} />
-        </button>
-        <RailTooltip label={t('rail.settings')} />
+      <div className="flex shrink-0 flex-col items-center gap-2">
+        {reportsEnabled && (
+          <div className="group/srv relative">
+            <button
+              type="button"
+              aria-label={t('report.title')}
+              aria-haspopup="dialog"
+              onClick={() => setReportOpen(true)}
+              className="grid h-11 w-11 place-items-center rounded-[14px] text-text-muted outline-none transition-colors hover:bg-bg-hover hover:text-text-header focus-visible:ring-2 focus-visible:ring-line-strong"
+            >
+              <Icon name="bug" className="text-[20px]" strokeWidth={1.8} />
+            </button>
+            <RailTooltip label={t('report.title')} />
+          </div>
+        )}
+        <div className="group/srv relative">
+          <button
+            onClick={() => setSettingsOpen(true)}
+            title={t('rail.settings')}
+            aria-label={t('rail.settings')}
+            className="grid h-11 w-11 place-items-center rounded-[14px] text-text-muted outline-none transition-colors hover:bg-bg-hover hover:text-text-header focus-visible:ring-2 focus-visible:ring-line-strong"
+          >
+            <Icon name="settings" className="text-[20px]" strokeWidth={1.8} />
+          </button>
+          <RailTooltip label={t('rail.settings')} />
+        </div>
       </div>
+      {reportOpen && <BugReportDialog onClose={() => setReportOpen(false)} />}
 
       <CreateServerDialog open={createOpen} onOpenChange={setCreateOpen} />
       <UnlockServerDialog />

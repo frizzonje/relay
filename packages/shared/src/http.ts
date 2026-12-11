@@ -10,6 +10,7 @@ export interface IceServer {
 }
 
 export interface ConfigResponse {
+  bugReportsEnabled?: boolean;
   iceServers: IceServer[];
   /**
    * Медиасервер (профиль `sfu` в compose). Поднят не у всех: self-host без него

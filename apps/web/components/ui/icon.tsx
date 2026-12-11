@@ -21,6 +21,12 @@ export type IconName = keyof typeof GLYPHS;
 const FILLED = new Set<IconName>(['more-horizontal', 'play']);
 
 const GLYPHS = {
+  bug: (
+    <>
+      <rect x="7" y="6" width="10" height="15" rx="5" />
+      <path d="m9 6-2-3m8 3 2-3M7 11 3 9m14 2 4-2M7 14H2m15 0h5M7 17l-4 3m14-3 4 3M12 12v8" />
+    </>
+  ),
   'arrow-down': (
     <>
       <path d="M12 5v14" />

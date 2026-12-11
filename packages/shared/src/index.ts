@@ -97,6 +97,7 @@ export * from './dm';
 export * from './presence';
 export * from './registry';
 export * from './http';
+export * from './bug-report';
 export * from './voice';
 export * from './call';
 export * from './events';

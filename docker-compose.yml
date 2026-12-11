@@ -111,6 +111,7 @@ services:
       # За потолком вытесняются самые старые вложения: том общий с реестром и
       # сертификатами, и кончиться он не должен. Принимает 2G / 512M / байты.
       - UPLOAD_MAX_TOTAL_BYTES=${UPLOAD_MAX_TOTAL_BYTES:-}
+      - BUG_REPORT_GITHUB_TOKEN=${BUG_REPORT_GITHUB_TOKEN:-}
       - SITE_PASSWORD=${SITE_PASSWORD:-}
       - SERVER_HOST=${SERVER_HOST:-localhost}
       - STUN_URLS=${STUN_URLS:-}
