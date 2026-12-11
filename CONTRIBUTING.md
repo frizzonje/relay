@@ -25,7 +25,7 @@ docker compose -f infra/docker-compose.dev.yml up
 ```bash
 docker compose -f infra/docker-compose.dev.yml up -d db
 docker run --rm --network relay-dev_default -v "$PWD":/mono -w /mono \
-  -e TEST_DATABASE_URL=postgresql://relay:relay@db:5432/relay_test node:20-alpine \
+  -e TEST_DATABASE_URL=postgresql://relay:relay@db:5432/relay_test node:22-alpine \
   sh -c 'corepack enable && pnpm install --frozen-lockfile && pnpm turbo run typecheck test build'
 ```
 

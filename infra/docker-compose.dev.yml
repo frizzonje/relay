@@ -2,14 +2,14 @@
 # Поднять из корня репо:  docker compose -f infra/docker-compose.dev.yml up
 # Затем открыть https://localhost (самоподписанный internal-CA Caddy).
 #
-# Нет локального Node: всё крутится в node:20-alpine (corepack → pnpm).
+# Нет локального Node: всё крутится в node:22-alpine (corepack → pnpm).
 # node_modules держим в именованных томах, чтобы bind-mount исходников с macOS
 # не затирал установленные в контейнере зависимости (и наоборот).
 
 name: relay-dev
 
 x-node: &node
-  image: node:20-alpine
+  image: node:22-alpine
   working_dir: /app
   environment:
     # macOS bind-mount не шлёт inotify — включаем polling для надёжного hot-reload.
@@ -112,7 +112,7 @@ services:
 
   # Медиасервер: docker compose -f infra/docker-compose.dev.yml --profile sfu up
   # Собирается из своего Dockerfile (bookworm, mediasoup — нативный воркер), а не
-  # из общего node:20-alpine: на musl он бы компилировался из исходников минутами.
+  # из общего node:22-alpine: на musl он бы компилировался из исходников минутами.
   # Hot-reload здесь не нужен — клиентская часть живёт в web.
   sfu:
     build:

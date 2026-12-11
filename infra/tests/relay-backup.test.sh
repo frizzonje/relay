@@ -66,7 +66,7 @@ LIST="$(tar tzf "$TAR" 2>/dev/null)"
 for want in ./u/photo.jpg ./u/state/registry.json ./c/certs/site.crt ./cfg/.env \
             ./cfg/docker-compose.prod.yml ./cfg/Caddyfile ./cfg/tls-mode.caddy \
             ./cfg/coturn-entrypoint.sh ./cfg/relay-cli.sh ./db.sql; do
-  check "contains $want" "yes" "$(echo "$LIST" | grep -qxF "$want" && echo yes || echo no)"
+  check "contains $want" "yes" "$(grep -qxF "$want" <<< "$LIST" && echo yes || echo no)"
 done
 # GNU first, BSD second: `stat -f` on coreutils means "filesystem status" and
 # succeeds with an answer to another question, so it can never fail into the
@@ -74,7 +74,7 @@ done
 check "the tarball is not world-readable (.env is in it)" "600" "$(stat -c '%a' "$TAR" 2>/dev/null || stat -f '%Lp' "$TAR")"
 # A dump, not a copy of the data directory: the volume must never be read here.
 check "the database was dumped, not copied" "yes" "$(grep -q 'pg_dump' "$WORK/compose.log" && echo yes || echo no)"
-check "and the data directory stayed out of the archive" "no" "$(echo "$LIST" | grep -q 'PG_VERSION' && echo yes || echo no)"
+check "and the data directory stayed out of the archive" "no" "$(grep -q 'PG_VERSION' <<< "$LIST" && echo yes || echo no)"
 
 echo
 echo "── backup refuses to write an archive without the database"
@@ -82,7 +82,7 @@ mv "$BIN/docker" "$BIN/docker.real-stub"
 printf '#!/usr/bin/env bash\nif [ "${1:-}" = "compose" ]; then exit 1; fi\nexec %s "$@"\n' "$REAL_DOCKER" >"$BIN/docker"
 chmod +x "$BIN/docker"
 OUT="$(relay backup)"
-check "a dead database stops the backup" "yes" "$(echo "$OUT" | grep -q 'Could not dump the database' && echo yes || echo no)"
+check "a dead database stops the backup" "yes" "$(grep -q 'Could not dump the database' <<< "$OUT" && echo yes || echo no)"
 check "and no half-backup was left behind" "1" "$(ls "$D"/backups/relay-backup-*.tar.gz 2>/dev/null | wc -l | tr -d ' ')"
 mv "$BIN/docker.real-stub" "$BIN/docker"
 
@@ -97,17 +97,14 @@ awk '/^  db:/{skip=1} /^  api:/{skip=0} !skip' "$WORK/compose.keep" >"$D/docker-
 OUT="$(relay backup)"
 PRE="$(newest)"
 check "an archive was still written" "yes" "$([ -n "$PRE" ] && echo yes || echo no)"
-check "it says what is in it" "yes" "$(echo "$OUT" | grep -q 'files and configuration only' && echo yes || echo no)"
+check "it says what is in it" "yes" "$(grep -q 'files and configuration only' <<< "$OUT" && echo yes || echo no)"
 check "no dump was attempted" "no" "$(grep -q 'pg_dump' "$WORK/compose.log" && echo yes || echo no)"
-# Listed once into a variable, not piped into `grep -q` three times: `-q`
-# stops reading at the first match, tar gets EPIPE, and `pipefail` turns a
-# successful match into a failed pipeline — the error is even printed, as
-# "tar: stdout: write error", right next to a check that says the file is
-# missing.
+# Read the archive once. Feed grep with a here-string so pipefail cannot
+# report SIGPIPE when grep stops at the first match.
 PRELIST="$(tar tzf "$PRE" 2>/dev/null)"
 check "and the archive carries the uploads and the config" "yes" \
-  "$(echo "$PRELIST" | grep -qxF ./cfg/.env && echo "$PRELIST" | grep -qxF ./u/photo.jpg && echo yes || echo no)"
-check "with no empty dump inside it" "no" "$(echo "$PRELIST" | grep -qxF ./db.sql && echo yes || echo no)"
+  "$(grep -qxF ./cfg/.env <<< "$PRELIST" && grep -qxF ./u/photo.jpg <<< "$PRELIST" && echo yes || echo no)"
+check "with no empty dump inside it" "no" "$(grep -qxF ./db.sql <<< "$PRELIST" && echo yes || echo no)"
 cp "$WORK/compose.keep" "$D/docker-compose.prod.yml"
 rm -f "$PRE"
 
@@ -120,7 +117,7 @@ docker run --rm -v "$VU":/u -v "$VC":/c alpine sh -c 'find /u /c -mindepth 1 -de
 echo "SITE_PASSWORD=wrong" >"$D/.env"
 echo "# clobbered" >"$D/Caddyfile"
 OUT="$(relay restore -y "$TAR")"
-check "restore reported success" "yes" "$(echo "$OUT" | grep -q '^✓ Restored' && echo yes || echo no)"
+check "restore reported success" "yes" "$(grep -q '^✓ Restored' <<< "$OUT" && echo yes || echo no)"
 check "uploads are back" "an uploaded file" "$(docker run --rm -v "$VU":/u alpine cat /u/photo.jpg 2>/dev/null)"
 check "registry is back" '{"servers":[{"id":"s1"}]}' "$(docker run --rm -v "$VU":/u alpine cat /u/state/registry.json 2>/dev/null)"
 check "certificates are back" "PEM" "$(docker run --rm -v "$VC":/c alpine cat /c/certs/site.crt 2>/dev/null)"
@@ -138,10 +135,10 @@ echo "── restore refuses what it should"
 docker run --rm -v "$VU":/u alpine sh -c 'echo survivor >/u/marker' >/dev/null
 tar czf "$WORK/junk.tar.gz" -C "$WORK" bin >/dev/null 2>&1
 OUT="$(relay restore -y "$WORK/junk.tar.gz")"
-check "a tarball that is not a relay backup is rejected" "yes" "$(echo "$OUT" | grep -q 'does not look like a relay backup' && echo yes || echo no)"
+check "a tarball that is not a relay backup is rejected" "yes" "$(grep -q 'does not look like a relay backup' <<< "$OUT" && echo yes || echo no)"
 check "and nothing was wiped on the way to finding out" "survivor" "$(docker run --rm -v "$VU":/u alpine cat /u/marker 2>/dev/null)"
 OUT="$(relay restore -y "$WORK/nope.tar.gz")"
-check "a missing file is rejected" "yes" "$(echo "$OUT" | grep -q 'No such file' && echo yes || echo no)"
+check "a missing file is rejected" "yes" "$(grep -q 'No such file' <<< "$OUT" && echo yes || echo no)"
 
 echo
 printf '  %d passed, %d failed\n' "$PASS" "$FAIL"

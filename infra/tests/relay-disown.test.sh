@@ -87,15 +87,15 @@ relay() { RELAY_DIR="$D" bash "$D/relay-cli.sh" "$@" 2>&1; }
 echo "── the list is read out of the database"
 seed
 OUT="$(relay disown)"
-check "the owned server is listed"  "yes" "$(echo "$OUT" | grep -q 'server   srv-1' && echo yes || echo no)"
-check "the owned channel too"       "yes" "$(echo "$OUT" | grep -q 'channel  ch-1'  && echo yes || echo no)"
-check "and the free server is not"  "no"  "$(echo "$OUT" | grep -q 'srv-2' && echo yes || echo no)"
+check "the owned server is listed"  "yes" "$(grep -q 'server   srv-1' <<< "$OUT" && echo yes || echo no)"
+check "the owned channel too"       "yes" "$(grep -q 'channel  ch-1' <<< "$OUT"  && echo yes || echo no)"
+check "and the free server is not"  "no"  "$(grep -q 'srv-2' <<< "$OUT" && echo yes || echo no)"
 check "listing does not stop api"   "no"  "$(grep -q 'stop api' "$WORK/compose.log" && echo yes || echo no)"
 
 echo
 echo "── releasing one releases exactly one"
 OUT="$(relay disown ch-1)"
-check "reported one entry"          "yes"      "$(echo "$OUT" | grep -q 'Released 1 entry' && echo yes || echo no)"
+check "reported one entry"          "yes"      "$(grep -q 'Released 1 entry' <<< "$OUT" && echo yes || echo no)"
 check "the channel is free now"     "-"        "$(owner_of channels ch-1)"
 check "the server was left alone"   "dev-gone" "$(owner_of servers srv-1)"
 check "api was stopped for it"      "yes"      "$(grep -q 'stop api' "$WORK/compose.log" && echo yes || echo no)"
@@ -104,8 +104,8 @@ check "and started again"           "yes"      "$(grep -q 'up -d api' "$WORK/com
 echo
 echo "── an id nobody owns changes nothing"
 OUT="$(relay disown ch-1)"
-check "says so plainly"             "yes"      "$(echo "$OUT" | grep -q 'Nothing owned matches ch-1' && echo yes || echo no)"
-check "api is up regardless"        "yes"      "$(echo "$OUT" | grep -q 'api restarted' && echo yes || echo no)"
+check "says so plainly"             "yes"      "$(grep -q 'Nothing owned matches ch-1' <<< "$OUT" && echo yes || echo no)"
+check "api is up regardless"        "yes"      "$(grep -q 'api restarted' <<< "$OUT" && echo yes || echo no)"
 
 echo
 echo "── an id shaped like SQL is data, not SQL"
@@ -113,17 +113,17 @@ echo "── an id shaped like SQL is data, not SQL"
 # support thread, out of anywhere — it is never a fragment of the query.
 OUT="$(relay disown "x'; UPDATE servers SET creator_id = NULL; --")"
 check "the injection released nothing" "dev-gone" "$(owner_of servers srv-1)"
-check "and was reported as a miss"     "yes"      "$(echo "$OUT" | grep -q 'Nothing owned matches' && echo yes || echo no)"
+check "and was reported as a miss"     "yes"      "$(grep -q 'Nothing owned matches' <<< "$OUT" && echo yes || echo no)"
 
 echo
 echo "── --all releases the rest"
 seed
 OUT="$(relay disown --all)"
-check "reported both entries"       "yes" "$(echo "$OUT" | grep -q 'Released 2 entries' && echo yes || echo no)"
+check "reported both entries"       "yes" "$(grep -q 'Released 2 entries' <<< "$OUT" && echo yes || echo no)"
 check "the server is free"          "-"   "$(owner_of servers srv-1)"
 check "the channel is free"         "-"   "$(owner_of channels ch-1)"
 OUT="$(relay disown)"
-check "and the list is empty after" "yes" "$(echo "$OUT" | grep -q 'already free to manage' && echo yes || echo no)"
+check "and the list is empty after" "yes" "$(grep -q 'already free to manage' <<< "$OUT" && echo yes || echo no)"
 
 echo
 printf '  %d passed, %d failed\n' "$PASS" "$FAIL"
