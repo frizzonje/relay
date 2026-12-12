@@ -28,7 +28,7 @@
   <a href="README.ru.md">Русский</a>
 </p>
 
----
+![Your people. Your server. A look at relay’s group chat, voice room with screen sharing and server health dashboard.](docs/assets/relay-demo.gif)
 
 relay is a Discord-style app you run on your own server: servers and channels,
 voice rooms with video and screen sharing, text chat with history, direct
