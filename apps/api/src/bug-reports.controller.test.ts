@@ -20,10 +20,26 @@ const cookie =
   IDENTITY_COOKIE + '=' + issueSession({ identityId: 'member', deviceId: 'device' }).value;
 let controller: BugReportsController;
 
-async function submit(input: unknown = report, session = cookie) {
+function request(session: string) {
   const req = { headers: { cookie: session }, is: () => true } as unknown as Request;
-  const res = { status: vi.fn().mockReturnThis(), json: vi.fn(), sendStatus: vi.fn() };
+  const res = {
+    status: vi.fn().mockReturnThis(),
+    json: vi.fn(),
+    sendStatus: vi.fn(),
+    setHeader: vi.fn(),
+  };
+  return { req, res };
+}
+
+async function submit(input: unknown = report, session = cookie) {
+  const { req, res } = request(session);
   await controller.submit(req, res as unknown as Response, input);
+  return res;
+}
+
+async function checkLimit(session = cookie) {
+  const { req, res } = request(session);
+  await controller.limit(req, res as unknown as Response);
   return res;
 }
 
@@ -42,9 +58,47 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+});
+
+it('reports the remaining window without spending attempts and permits sending after ten minutes', async () => {
+  vi.useFakeTimers();
+  expect((await checkLimit('')).status).toHaveBeenCalledWith(401);
+  expect((await checkLimit()).json).toHaveBeenCalledWith({ retryAfterSeconds: 0 });
+  await submit();
+  vi.advanceTimersByTime(65_250);
+  await submit({ ...report, description: 'Second' });
+  github.mockResolvedValueOnce({ status: 403 });
+  const failed = await submit({ ...report, description: 'Third' });
+  expect(failed.sendStatus).toHaveBeenCalledWith(502);
+  expect(failed.setHeader).toHaveBeenCalledWith('Retry-After', '535');
+  const fourth = { ...report, description: 'Fourth' };
+  const limited = await submit(fourth);
+  expect(limited.sendStatus).toHaveBeenCalledWith(429);
+  expect(limited.setHeader).toHaveBeenCalledWith('Retry-After', '535');
+  expect((await checkLimit()).json).toHaveBeenCalledWith({ retryAfterSeconds: 535 });
+  expect((await submit()).json).toHaveBeenCalledWith({ number: 42 });
+  expect(github).toHaveBeenCalledTimes(3);
+  vi.advanceTimersByTime(534_750);
+  expect((await checkLimit()).json).toHaveBeenCalledWith({ retryAfterSeconds: 0 });
+  expect((await submit(fourth)).status).toHaveBeenCalledWith(201);
+});
+
+it('uses the later deadline when both the installation and the member are limited', async () => {
+  vi.useFakeTimers();
+  for (let i = 0; i < 17; i++) {
+    whoIs.mockResolvedValueOnce({ ok: true, identity: { id: 'other-' + i } });
+    await submit();
+  }
+  vi.advanceTimersByTime(60_000);
+  for (const description of ['One', 'Two', 'Three']) await submit({ ...report, description });
+  expect((await checkLimit()).json).toHaveBeenCalledWith({ retryAfterSeconds: 600 });
+  whoIs.mockResolvedValueOnce({ ok: true, identity: { id: 'unlimited' } });
+  expect((await submit()).setHeader).toHaveBeenCalledWith('Retry-After', '540');
+  expect(github).toHaveBeenCalledTimes(20);
 });
 
 it('publishes the allowed fields and shares a single issue across concurrent retries', async () => {

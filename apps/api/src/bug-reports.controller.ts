@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Body, Controller, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, Post, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import {
   BUG_REPORT_EVENT_LIMIT,
@@ -81,11 +81,12 @@ async function publish(report: BugReport, token: string): Promise<number> {
   return issue.number;
 }
 
-const HOUR = 60 * 60 * 1000;
+const REPORT_WINDOW_MS = 10 * 60 * 1000;
 
 @Controller('api/bug-reports')
 export class BugReportsController {
-  private readonly attempts = new WindowCounter(HOUR);
+  // WindowCounter включает последнюю миллисекунду. Ровно в 10:00 уже можно отправлять.
+  private readonly attempts = new WindowCounter(REPORT_WINDOW_MS - 1);
   private readonly recent = new Map<string, { expires: number; issue: Promise<number> }>();
 
   constructor(
@@ -93,6 +94,21 @@ export class BugReportsController {
     private readonly settings: SettingsService,
     private readonly roles: RolesService,
   ) {}
+
+  private retryAfterSeconds(id: string, now = Date.now()): number {
+    return Math.max(
+      this.attempts.retryAfterSeconds(id, 3, now),
+      this.attempts.retryAfterSeconds('installation', 20, now),
+    );
+  }
+
+  @Get('limit')
+  async limit(@Req() req: Request, @Res() res: Response) {
+    const me = await requireIdentity(this.identity, req, res);
+    if (!me) return;
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ retryAfterSeconds: this.retryAfterSeconds(me.identity.id) });
+  }
 
   @Post()
   async submit(@Req() req: Request, @Res() res: Response, @Body() input: unknown) {
@@ -120,17 +136,22 @@ export class BugReportsController {
       .digest('hex');
     let entry = this.recent.get(key);
     if (!entry) {
-      if (this.attempts.count(id) >= 3 || this.attempts.count('installation') >= 20)
+      const wait = this.retryAfterSeconds(id, now);
+      if (wait) {
+        res.setHeader('Retry-After', String(wait));
         return res.sendStatus(429);
-      this.attempts.hit(id);
-      this.attempts.hit('installation');
-      entry = { expires: now + HOUR, issue: publish(report, token) };
+      }
+      this.attempts.hit(id, now);
+      this.attempts.hit('installation', now);
+      entry = { expires: now + REPORT_WINDOW_MS, issue: publish(report, token) };
       this.recent.set(key, entry);
     }
     try {
       return res.status(201).json({ number: await entry.issue });
     } catch {
       this.recent.delete(key);
+      const wait = this.retryAfterSeconds(id);
+      if (wait) res.setHeader('Retry-After', String(wait));
       return res.sendStatus(502);
     }
   }

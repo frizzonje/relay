@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   BUG_REPORT_REPOSITORY,
   BUG_REPORT_TEXT_LIMIT,
@@ -25,8 +25,64 @@ import { clientVersion } from '@/lib/version';
 import { useSetting } from '@/stores/config';
 import { useDesktopStore } from '@/stores/desktop';
 
+function useReportLimit() {
+  const [deadline, setDeadline] = useState(0);
+  const [seconds, setSeconds] = useState(0);
+
+  useEffect(() => {
+    const request = new AbortController();
+    void fetch(apiUrl('/api/bug-reports/limit'), {
+      credentials: 'include',
+      signal: request.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const { retryAfterSeconds } = await response.json();
+        if (
+          !request.signal.aborted &&
+          Number.isSafeInteger(retryAfterSeconds) &&
+          retryAfterSeconds > 0
+        )
+          setDeadline(Date.now() + retryAfterSeconds * 1000);
+      })
+      .catch(() => {
+        // На старом сервере лимит узнаем только при отправке.
+      });
+    return () => request.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!deadline) return;
+    // После сна или сворачивания считаем от времени разблокировки, а не по тикам.
+    const update = () => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setSeconds(left);
+      if (!left) setDeadline(0);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, [deadline]);
+
+  function retryAfter(response: Response) {
+    const wait = Number(response.headers?.get('Retry-After'));
+    if (!Number.isSafeInteger(wait) || wait <= 0) return false;
+    setDeadline(Date.now() + wait * 1000);
+    return true;
+  }
+
+  const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
+  const remainder = String(seconds % 60).padStart(2, '0');
+  return { countdown: seconds ? `${minutes}:${remainder}` : '', retryAfter };
+}
+
 export function BugReportDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
+  const { countdown, retryAfter } = useReportLimit();
   const [description, setDescription] = useState('');
   const [events] = useState(snapshotReportEvents);
   const [includeEvents, setIncludeEvents] = useState(false);
@@ -49,7 +105,7 @@ export function BugReportDialog({ onClose }: { onClose: () => void }) {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (busy || !description.trim()) return;
+    if (busy || countdown || !description.trim()) return;
     setBusy(true);
     setError(null);
     const report: BugReport = {
@@ -68,7 +124,11 @@ export function BugReportDialog({ onClose }: { onClose: () => void }) {
         signal: AbortSignal.timeout(20000),
         body: JSON.stringify(report),
       });
-      if (response.status === 429) return setError('report.limit');
+      if (response.status === 429) {
+        if (!retryAfter(response)) setError('report.limit');
+        return;
+      }
+      if (response.status === 502) retryAfter(response);
       if (response.status === 401 || response.status === 403) return setError('report.session');
       if (response.status === 503) return setError('report.disabled');
       if (response.status !== 201) throw new Error();
@@ -147,8 +207,18 @@ export function BugReportDialog({ onClose }: { onClose: () => void }) {
               <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
                 {t('common.cancel')}
               </Button>
-              <Button type="submit" disabled={busy || !description.trim()}>
-                {t(busy ? 'report.sending' : 'report.send')}
+              <Button
+                type="submit"
+                disabled={busy || !!countdown || !description.trim()}
+                className={
+                  countdown
+                    ? 'bg-bg-hover text-text-muted tabular-nums disabled:opacity-100'
+                    : undefined
+                }
+              >
+                {countdown
+                  ? t('report.countdown', { time: countdown })
+                  : t(busy ? 'report.sending' : 'report.send')}
               </Button>
             </DialogFooter>
           </form>

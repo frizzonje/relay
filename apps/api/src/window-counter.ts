@@ -28,6 +28,13 @@ export class WindowCounter {
     return entry.count;
   }
 
+  /** До конца текущего окна. Повторный отказ не продлевает ожидание. */
+  retryAfterSeconds(key: string, limit: number, now = Date.now()): number {
+    const entry = this.entries.get(key);
+    if (!entry || entry.count < limit || now > entry.resetAt) return 0;
+    return Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+  }
+
   /** Отметить событие. Возвращает счёт вместе с ним. */
   hit(key: string, now = Date.now()): number {
     const entry = this.entries.get(key);

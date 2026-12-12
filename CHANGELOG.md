@@ -5,6 +5,13 @@ it: every entry says what changes on your machine and for the people using it.
 Releases before 1.0.0 are on the [releases page](https://github.com/frizzonje/relay/releases) —
 reconstructing notes for them after the fact would be invention, not history.
 
+## 2.2.1 — 2026-12-13
+
+- **Bug reports.** The Send button now counts down until the next attempt,
+  even after you reopen the form. You can keep editing while you wait.
+  The limits are now three attempts per person and twenty per installation
+  every ten minutes, down from an hour.
+
 ## 2.2.0 — 2026-12-11
 
 - **Report a bug from Relay.** Configure `BUG_REPORT_GITHUB_TOKEN` on a trusted

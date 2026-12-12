@@ -89,6 +89,7 @@ async function bootstrap() {
   if (corsOrigin) {
     app.enableCors({
       origin: corsOrigin.split(',').map((o) => o.trim()),
+      exposedHeaders: ['Retry-After'],
       credentials: true,
     });
   }
