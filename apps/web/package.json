@@ -11,6 +11,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@audio/dynamics-compressor": "0.4.1",
+    "@audio/dynamics-limiter": "0.3.1",
     "@fontsource/ibm-plex-mono": "^5",
     "@fontsource/ibm-plex-sans": "^5",
     "@radix-ui/react-dialog": "^1.1.4",
