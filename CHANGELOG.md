@@ -5,6 +5,13 @@ it: every entry says what changes on your machine and for the people using it.
 Releases before 1.0.0 are on the [releases page](https://github.com/frizzonje/relay/releases) —
 reconstructing notes for them after the fact would be invention, not history.
 
+## 2.3.0 — 2026-12-13
+
+- **Download the desktop client from your browser.** The sign-in screens and
+  toolbar now offer the latest stable installer for Windows, macOS or Linux
+  alongside a link to the Relay repository. If the browser cannot identify
+  your platform, you can choose a build. No server configuration is required.
+
 ## 2.2.1 — 2026-12-13
 
 - **Bug reports.** The Send button now counts down until the next attempt,
