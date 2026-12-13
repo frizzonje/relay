@@ -33,3 +33,5 @@ clients/ios/**/*.xcassets/**/Contents.json
 # клиент. Вечно красная проверка учит не смотреть на проверки.
 clients/desktop/src-tauri/target
 clients/desktop/src-tauri/gen/schemas
+
+apps/web/public/voice-smoothing-worklet.js

@@ -30,3 +30,5 @@ apps/api/data/
 # Внутренние рабочие заметки и референсы (вне репозитория)
 docs/history/
 reference/
+
+apps/web/public/voice-smoothing-worklet.js

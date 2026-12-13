@@ -13,6 +13,7 @@ export default tseslint.config(
     ignores: [
       '**/node_modules/**',
       '**/.next/**',
+      'apps/web/public/voice-smoothing-worklet.js',
       '**/dist/**',
       '**/.turbo/**',
       '**/coverage/**',
