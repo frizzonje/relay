@@ -5,6 +5,14 @@ it: every entry says what changes on your machine and for the people using it.
 Releases before 1.0.0 are on the [releases page](https://github.com/frizzonje/relay/releases) —
 reconstructing notes for them after the fact would be invention, not history.
 
+## Unreleased
+
+- **Voice leveling** softens sudden loud voices in calls and voice channels.
+  Each speaker is processed separately on the listener’s device. Screen share
+  audio and your outgoing microphone stay unchanged. Leveling is on by default.
+  You can turn it off in **Audio and video**, even during a call. If the browser
+  cannot run the effect, voices still play through the usual volume controls.
+
 ## 2.3.0 — 2026-12-13
 
 - **Download the desktop client from your browser.** The sign-in screens and
