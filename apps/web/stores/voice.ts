@@ -197,6 +197,7 @@ interface VoiceState {
   micThreshold: number;
   /** Все звуки сайта включены (false = глобальный мут: и пиры, и sfx). */
   speakersOn: boolean;
+  voiceSmoothing: boolean;
   /** Список доступных устройств воспроизведения (audiooutput). */
   speakers: MediaDeviceInfo[];
   /** deviceId выбранного устройства вывода (null = системный дефолт). */
@@ -246,6 +247,7 @@ interface VoiceState {
   setCurrentMic: (id: string | null, label: string) => void;
   setMicThreshold: (v: number) => void;
   setSpeakersOn: (v: boolean) => void;
+  setVoiceSmoothing: (on: boolean) => void;
   setSpeakers: (speakers: MediaDeviceInfo[]) => void;
   setCurrentSpeaker: (id: string | null, label: string) => void;
   setCameras: (cameras: MediaDeviceInfo[]) => void;
@@ -277,6 +279,7 @@ export const useVoiceStore = create<VoiceState>((set) => ({
   currentMicLabel: '',
   micThreshold: 0,
   speakersOn: true,
+  voiceSmoothing: true,
   speakers: [],
   currentSpeakerId: null,
   currentSpeakerLabel: '',
@@ -304,6 +307,7 @@ export const useVoiceStore = create<VoiceState>((set) => ({
   setCurrentMic: (id, label) => set({ currentMicId: id, currentMicLabel: label }),
   setMicThreshold: (v) => set({ micThreshold: v }),
   setSpeakersOn: (v) => set({ speakersOn: v }),
+  setVoiceSmoothing: (on) => set({ voiceSmoothing: on }),
   setSpeakers: (speakers) => set({ speakers }),
   setCurrentSpeaker: (id, label) => set({ currentSpeakerId: id, currentSpeakerLabel: label }),
   setCameras: (cameras) => set({ cameras }),

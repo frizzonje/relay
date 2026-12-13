@@ -42,7 +42,12 @@ import {
 
 // Микшер, устройство вывода и захват микрофона живут в своих файлах. Наружу
 // уезжают отсюда: компоненты знают один адрес, `@/lib/voice`.
-export { refreshSpeakers, resumeVoiceAudio, setSpeaker } from '@/lib/voice/output';
+export {
+  refreshSpeakers,
+  resumeVoiceAudio,
+  setSpeaker,
+  setVoiceSmoothing,
+} from '@/lib/voice/output';
 import {
   currentScreenMode,
   currentVideoTrack,

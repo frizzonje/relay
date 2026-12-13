@@ -1118,6 +1118,8 @@
   "settings.option.voice.screenMaxHeight.720": "720p",
   "settings.output": "Устройство вывода",
   "settings.output.default": "Системное по умолчанию",
+  "settings.voiceSmoothing": "Сглаживание громкости",
+  "settings.voiceSmoothing.hint": "Приглушает крики собеседников только у вас. Не влияет на звук трансляций.",
   "settings.placeholder": "раздел появится позже",
   "settings.pushToTalk": "Push-to-talk",
   "settings.pushToTalk.hint": "Микрофон открыт, только пока удерживаете пробел.",

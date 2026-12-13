@@ -41,6 +41,7 @@ import {
   refreshCameras,
   setMic,
   setSpeaker,
+  setVoiceSmoothing,
   setCamera,
   setNoiseSuppression,
   setAutoGain,
@@ -520,6 +521,7 @@ export function SettingsDialog({
   const mics = useVoiceStore((s) => s.mics);
   const currentMicId = useVoiceStore((s) => s.currentMicId);
   const speakers = useVoiceStore((s) => s.speakers);
+  const voiceSmoothing = useVoiceStore((s) => s.voiceSmoothing);
   const currentSpeakerId = useVoiceStore((s) => s.currentSpeakerId);
   const cameras = useVoiceStore((s) => s.cameras);
   const currentCamId = useVoiceStore((s) => s.currentCamId);
@@ -683,6 +685,12 @@ export function SettingsDialog({
                     devices={speakers}
                     fallback={t('settings.output.default')}
                     onChange={(id) => void setSpeaker(id)}
+                  />
+                  <Toggle
+                    checked={voiceSmoothing}
+                    onChange={setVoiceSmoothing}
+                    title={t('settings.voiceSmoothing')}
+                    hint={t('settings.voiceSmoothing.hint')}
                   />
                   <InputLevel active={open && tab === 'av'} />
                   <div className="flex flex-col gap-2.5">

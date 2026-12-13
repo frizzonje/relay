@@ -45,7 +45,7 @@ interface PeerAudio {
 let audioCtx: AudioContext | null = null;
 let masterGain: GainNode | null = null;
 let speakersOn = true;
-let smoothing = true;
+const SMOOTHING_KEY = 'relay-voice-smoothing';
 const SPEAKER_KEY = 'relay-speaker-id';
 
 const peerAudio = new Map<string, PeerAudio>();
@@ -69,6 +69,7 @@ let around: OutputSurroundings = { forgetSpeaker: () => {} };
 
 export function initOutput(surroundings: OutputSurroundings): void {
   around = surroundings;
+  applyVoiceSmoothing(readStored(SMOOTHING_KEY) !== '0');
 }
 
 /**
@@ -130,8 +131,13 @@ function ensurePeerAudio(peerId: string, stream: MediaStream | null): PeerAudio 
   return pa;
 }
 
-export function applyVoiceSmoothing(on: boolean) {
-  smoothing = on;
+export function setVoiceSmoothing(on: boolean) {
+  writeStored(SMOOTHING_KEY, on ? '1' : '0');
+  applyVoiceSmoothing(on);
+}
+
+function applyVoiceSmoothing(on: boolean) {
+  useVoiceStore.getState().setVoiceSmoothing(on);
   for (const pa of peerAudio.values()) {
     for (const entry of pa.entries.values()) entry.path?.setEnabled(on);
   }
@@ -179,7 +185,7 @@ export function attachRemoteAudio(
   const tile = tileOf(peerId);
   gain.gain.value = (role === 'voice' ? tile?.volume : tile?.screenVolume) ?? 1;
   const path = role === 'voice' ? connectVoicePath(ctx, source, gain) : null;
-  if (path) path.setEnabled(smoothing);
+  if (path) path.setEnabled(useVoiceStore.getState().voiceSmoothing);
   else source.connect(gain);
   gain.connect(masterGain ?? ctx.destination);
 

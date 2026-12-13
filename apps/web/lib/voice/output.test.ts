@@ -159,3 +159,42 @@ it('ignores stale ended after replacement and releases everything before late re
   for (const node of [...sources, ...gains.slice(1), ...analysers]) expect(node.edges.size).toBe(0);
   expect(document.querySelector('audio')).toBeNull();
 });
+
+it('restores off without a write or module request and updates current and future voices', async () => {
+  const values = new Map([['relay-voice-smoothing', '0']]);
+  const setItem = vi.fn((k: string, v: string) => values.set(k, v));
+  vi.stubGlobal('localStorage', { getItem: (k: string) => values.get(k) ?? null, setItem });
+  const { output, sources, addModule, settle } = await setup();
+  const { useVoiceStore } = await import('@/stores/voice');
+  output.initOutput({ forgetSpeaker: vi.fn() });
+  expect(useVoiceStore.getState().voiceSmoothing).toBe(false);
+  expect(setItem).not.toHaveBeenCalled();
+  output.attachRemoteAudio('a', track(), '0', null, 'voice');
+  expect(addModule).not.toHaveBeenCalled();
+  output.setVoiceSmoothing(true);
+  await settle();
+  output.attachRemoteAudio('b', track(), '0', null, 'voice');
+  await settle();
+  const active = () => sources.map((s) => [...s.edges].some((node) => node instanceof Processor));
+  expect(active()).toEqual([true, true]);
+  expect(values.get('relay-voice-smoothing')).toBe('1');
+  output.setVoiceSmoothing(false);
+  await settle();
+  expect(values.get('relay-voice-smoothing')).toBe('0');
+  expect(active()).toEqual([false, false]);
+});
+
+it('defaults to on and can switch even if storage is blocked', async () => {
+  const blocked = () => {
+    throw Error('private storage');
+  };
+  vi.stubGlobal('localStorage', { getItem: blocked, setItem: blocked });
+  const { output, addModule } = await setup();
+  const { useVoiceStore } = await import('@/stores/voice');
+  output.initOutput({ forgetSpeaker: vi.fn() });
+  expect(useVoiceStore.getState().voiceSmoothing).toBe(true);
+  output.setVoiceSmoothing(false);
+  expect(useVoiceStore.getState().voiceSmoothing).toBe(false);
+  output.attachRemoteAudio('a', track(), '0', null, 'voice');
+  expect(addModule).not.toHaveBeenCalled();
+});
