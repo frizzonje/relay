@@ -45,6 +45,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   prune.onModuleDestroy();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -221,13 +222,20 @@ describe('расписание', () => {
 
   it('выключение останавливает уборку тем же путём', async () => {
     await tune(settings, 'people.pruneInactiveDays', 30);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const sweep = vi.spyOn(prune, 'sweep');
     prune.onModuleInit();
+    // Выключение снимает таймер, но уже начатая транзакция доходит до конца.
+    // Дождёмся её, чтобы она не застала запись, созданную после выключения.
+    expect(sweep).toHaveBeenCalledTimes(1);
+    await expect(sweep.mock.results[0].value).resolves.toBe(0);
     await tune(settings, 'people.pruneInactiveDays', 0);
 
     const ancient = await person();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(await alive(ancient)).toBe(true);
+    vi.advanceTimersByTime(60 * 60 * 1000);
+    expect(sweep).toHaveBeenCalledTimes(1);
     expect(await prune.sweep()).toBe(0);
+    expect(await alive(ancient)).toBe(true);
   });
 
   it('отписка при остановке модуля: погашенный сервис больше не будят', async () => {
