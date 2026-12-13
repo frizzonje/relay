@@ -404,6 +404,7 @@ export function createSubscriber({
           consumer.track,
           AUDIO_SLOT[c.source] ?? '9',
           audioOf(peerId),
+          c.source === 'mic' ? 'voice' : 'screen',
         );
       } else {
         applyLayers(peerId, consumer);

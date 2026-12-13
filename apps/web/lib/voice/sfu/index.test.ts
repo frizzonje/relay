@@ -410,6 +410,7 @@ describe('обрыв сигналинга посреди звонка', () => {
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      'voice',
     );
   });
 

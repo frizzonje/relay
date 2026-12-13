@@ -5,7 +5,7 @@ import { getSfx } from '@/lib/sfx';
 import { tx as msg } from '@/lib/i18n';
 import { useVoiceStore } from '@/stores/voice';
 import { diag } from '@/lib/voice/diag';
-import { cmpMid } from '@/lib/voice/mid';
+import { connectVoicePath } from './voice-smoothing';
 import { roleOf, setTileScreenAudio, tileOf } from '@/lib/voice/tiles';
 import { readStored, writeStored } from '@/lib/storage';
 
@@ -17,17 +17,12 @@ let vadBuf: Uint8Array<ArrayBuffer> | null = null;
 // собственный GainNode → destination; чужой <video> при этом заглушён (muted),
 // чтобы звук не игрался дважды.
 //
-// Роль дорожки (голос/демонстрация) определяем НЕ по порядку прихода ontrack —
-// он не гарантирован и плавает между браузерами (отсюда и брался эффект
-// «рандомно кто-то глохнет в одну сторону»), — а по mid её transceiver'а.
-// Микрофон создаётся первым (createPeer), звук демонстрации — позже
-// (sendScreenTo), значит у микрофона mid меньше. Сортируем дорожки пира по mid:
-// наименьший = голос, остальные = звук демонстрации. Это устойчиво к
-// ренеготиации, glare и ICE-restart.
+// Роль сообщает транспорт. Сглаживание работает только на микрофонах,
+// перед ручным усилением. Анализаторы получают исходный сигнал.
 //
 // Плюс держим на каждого пира скрытый muted-<audio> с его потоком: без привязки
 // дорожки к media-элементу WebAudio-граф на части Chrome/Safari молчит. Громкость
-// 0–2 (1 = 100%), как в Discord (Web Audio, а не потолок <audio>.volume в 1.0).
+// 0–3 (1 = 100%).
 // ─────────────────────────────────────────────────────────────────────────
 
 interface RemoteAudioEntry {
@@ -35,12 +30,13 @@ interface RemoteAudioEntry {
   gain: GainNode;
   analyser: AnalyserNode; // ответвление от source для детекта «говорит сейчас»
   track: MediaStreamTrack;
-  mid: string; // стабильный ключ маршрутизации на всё время жизни transceiver'а
-  isScreen: boolean;
+  role: 'voice' | 'screen';
+  path: ReturnType<typeof connectVoicePath> | null;
+  dispose(): void;
 }
 
 interface PeerAudio {
-  entries: Map<string, RemoteAudioEntry>; // ключ — mid (или запасной idx-N)
+  entries: Map<string, RemoteAudioEntry>; // ключ — mid (или роль до назначения mid)
   sink: HTMLAudioElement; // скрытый muted-приёмник: «прокачивает» дорожки
   micGain: GainNode | null; // вычисляемые ссылки для setPeerVolume/setPeerScreenVolume
   screenGain: GainNode | null;
@@ -49,6 +45,7 @@ interface PeerAudio {
 let audioCtx: AudioContext | null = null;
 let masterGain: GainNode | null = null;
 let speakersOn = true;
+let smoothing = true;
 const SPEAKER_KEY = 'relay-speaker-id';
 
 const peerAudio = new Map<string, PeerAudio>();
@@ -133,38 +130,36 @@ function ensurePeerAudio(peerId: string, stream: MediaStream | null): PeerAudio 
   return pa;
 }
 
-// Пересчитываем роли дорожек пира (голос/демонстрация) по порядку mid и
-// применяем сохранённую громкость. Идемпотентно — зовём при каждом изменении.
-function reassignAudioRoles(peerId: string) {
-  const pa = peerAudio.get(peerId);
-  if (!pa) return;
-  const sorted = [...pa.entries.values()].sort((a, b) => cmpMid(a.mid, b.mid));
-  const t = tileOf(peerId);
-  const voiceVol = t?.volume ?? 1;
-  const screenVol = t?.screenVolume ?? 1;
+export function applyVoiceSmoothing(on: boolean) {
+  smoothing = on;
+  for (const pa of peerAudio.values()) {
+    for (const entry of pa.entries.values()) entry.path?.setEnabled(on);
+  }
+}
+
+function refreshGains(peerId: string, pa: PeerAudio) {
   pa.micGain = null;
   pa.screenGain = null;
-  sorted.forEach((e, i) => {
-    e.isScreen = i > 0; // первый по mid — микрофон, остальные — звук демонстрации
-    e.gain.gain.value = e.isScreen ? screenVol : voiceVol;
-    if (e.isScreen) pa.screenGain = e.gain;
-    else pa.micGain = e.gain;
-  });
+  for (const entry of pa.entries.values()) {
+    if (entry.role === 'screen') pa.screenGain = entry.gain;
+    else pa.micGain = entry.gain;
+  }
   recomputeScreenAudioIcon(peerId);
 }
 
 // Иконку громкости трансляции показываем, пока жива незаглушённая дорожка демонстрации.
 function recomputeScreenAudioIcon(peerId: string) {
   const pa = peerAudio.get(peerId);
-  const screen = pa && [...pa.entries.values()].find((e) => e.isScreen);
+  const screen = pa && [...pa.entries.values()].find((e) => e.role === 'screen');
   setTileScreenAudio(peerId, !!screen && !screen.track.muted && screen.track.readyState === 'live');
 }
 
 export function attachRemoteAudio(
   peerId: string,
   track: MediaStreamTrack,
-  mid: string | null,
+  slot: string | null,
   stream: MediaStream | null,
+  role: 'voice' | 'screen',
 ) {
   // Слушателя не подключаем к микшеру вовсе. В прямых звонках сервера между
   // нами нет, и «он не вправе говорить» здесь держится только на этой строчке:
@@ -176,44 +171,52 @@ export function attachRemoteAudio(
   }
   const ctx = getAudioCtx();
   const pa = ensurePeerAudio(peerId, stream);
-  const key = mid || `idx-${pa.entries.size}`;
-
-  // Повторный ontrack по тому же mid (например, после ренеготиации) — снимаем
-  // прежний узел, чтобы не плодить дубли и не оставлять «мёртвый» источник.
-  const prev = pa.entries.get(key);
-  if (prev) {
-    prev.source.disconnect();
-    prev.gain.disconnect();
-  }
+  const key = slot ?? `role-${role}`;
+  pa.entries.get(key)?.dispose();
 
   const source = ctx.createMediaStreamSource(new MediaStream([track]));
   const gain = ctx.createGain();
-  source.connect(gain);
+  const tile = tileOf(peerId);
+  gain.gain.value = (role === 'voice' ? tile?.volume : tile?.screenVolume) ?? 1;
+  const path = role === 'voice' ? connectVoicePath(ctx, source, gain) : null;
+  if (path) path.setEnabled(smoothing);
+  else source.connect(gain);
   gain.connect(masterGain ?? ctx.destination);
 
-  // Ответвление на анализатор — для индикации «говорит сейчас». Снимаем уровень с
-  // source (ДО gain), чтобы обводка зависела от речи собеседника, а не от того,
-  // как ты ему подкрутил громкость. source уже «тянется» путём source→gain→master,
-  // поэтому анализатору отдельный выход в destination не нужен.
   const analyser = ctx.createAnalyser();
   analyser.fftSize = ANALYSER_FFT_SIZE;
   source.connect(analyser);
 
-  const entry: RemoteAudioEntry = { source, gain, analyser, track, mid: key, isScreen: false };
-  pa.entries.set(key, entry);
-
-  // Дорожка завершилась (демонстрацию остановили) — убираем узел, пересчитываем роли.
-  track.addEventListener('ended', () => {
-    entry.source.disconnect();
-    entry.gain.disconnect();
-    pa.entries.delete(key);
-    reassignAudioRoles(peerId);
-  });
   const refreshIcon = () => recomputeScreenAudioIcon(peerId);
+  function ended() {
+    if (peerAudio.get(peerId) !== pa || pa.entries.get(key) !== entry) return;
+    entry.dispose();
+    pa.entries.delete(key);
+    refreshGains(peerId, pa);
+  }
+
+  const entry: RemoteAudioEntry = {
+    source,
+    gain,
+    analyser,
+    track,
+    role,
+    path,
+    dispose() {
+      track.removeEventListener('ended', ended);
+      track.removeEventListener('mute', refreshIcon);
+      track.removeEventListener('unmute', refreshIcon);
+      path?.dispose();
+      source.disconnect();
+      analyser.disconnect();
+      gain.disconnect();
+    },
+  };
+  pa.entries.set(key, entry);
+  track.addEventListener('ended', ended);
   track.addEventListener('mute', refreshIcon);
   track.addEventListener('unmute', refreshIcon);
-
-  reassignAudioRoles(peerId);
+  refreshGains(peerId, pa);
 }
 
 /**
@@ -225,20 +228,17 @@ export function detachRemoteAudio(peerId: string, track: MediaStreamTrack) {
   if (!pa) return;
   for (const [key, entry] of pa.entries) {
     if (entry.track !== track) continue;
-    entry.source.disconnect();
-    entry.gain.disconnect();
+    entry.dispose();
     pa.entries.delete(key);
   }
-  reassignAudioRoles(peerId);
+  refreshGains(peerId, pa);
 }
 
 export function cleanupPeerAudio(peerId: string) {
   const pa = peerAudio.get(peerId);
   if (!pa) return;
-  pa.entries.forEach((e) => {
-    e.source.disconnect();
-    e.gain.disconnect();
-  });
+  pa.entries.forEach((entry) => entry.dispose());
+  pa.entries.clear();
   pa.sink.srcObject = null;
   pa.sink.remove();
   peerAudio.delete(peerId);
@@ -299,15 +299,7 @@ export async function setSpeaker(deviceId: string) {
 
 /** Снимаем микшер целиком: узлы Web Audio и скрытые приёмники всех собеседников. */
 export function teardownPeerAudio() {
-  peerAudio.forEach((pa) => {
-    pa.entries.forEach((e) => {
-      e.source.disconnect();
-      e.gain.disconnect();
-    });
-    pa.sink.srcObject = null;
-    pa.sink.remove();
-  });
-  peerAudio.clear();
+  for (const id of peerAudio.keys()) cleanupPeerAudio(id);
 }
 
 /** Включён ли звук. Глушилка выключает и микрофон — но это решает дирижёр. */
@@ -339,7 +331,7 @@ export function setPeerGain(peerId: string, kind: 'voice' | 'screen', value: num
 export function peerVoiceAnalysers(): [string, AnalyserNode | undefined][] {
   return [...peerAudio].map(([peerId, pa]) => [
     peerId,
-    [...pa.entries.values()].find((e) => !e.isScreen)?.analyser,
+    [...pa.entries.values()].find((e) => e.role === 'voice')?.analyser,
   ]);
 }
 

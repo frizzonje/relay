@@ -32,6 +32,11 @@ sockets.on = vi.fn((event: string, h: (...a: unknown[]) => unknown) => {
   handlers[event] = h;
 });
 
+const attach = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/voice/output', async (original) => ({
+  ...(await original<typeof import('../output')>()),
+  attachRemoteAudio: attach,
+}));
 vi.mock('@/lib/socket', () => ({ getSocket: () => sockets }));
 vi.mock('@/lib/config', () => ({ getIceServers: () => Promise.resolve([]) }));
 vi.mock('@/lib/sfx', () => ({ getSfx: () => ({ play: vi.fn() }) }));
@@ -89,7 +94,7 @@ class FakePC {
   getSenders() {
     return [];
   }
-  getTransceivers() {
+  getTransceivers(): unknown[] {
     return [];
   }
   async createOffer() {
@@ -183,6 +188,26 @@ async function callWith(peerId = 'aaa') {
   await fire('peers', [{ id: peerId, name: 'A' }]);
   return FakePC.instances[0];
 }
+
+it('экран с mid 10 приходит раньше голоса с mid 2', async () => {
+  const pc = await callWith();
+  const audio = (mid: string) => ({ mid, receiver: { track: { kind: 'audio' } } });
+  const screen = audio('10'),
+    mic = audio('2');
+  pc.getTransceivers = () => [screen, mic];
+  for (const transceiver of [screen, mic]) {
+    pc.ontrack!({ track: transceiver.receiver.track, transceiver, streams: [fakeStream] });
+  }
+  expect(attach).toHaveBeenNthCalledWith(
+    1,
+    'aaa',
+    screen.receiver.track,
+    '10',
+    fakeStream,
+    'screen',
+  );
+  expect(attach).toHaveBeenNthCalledWith(2, 'aaa', mic.receiver.track, '2', fakeStream, 'voice');
+});
 
 describe('mesh — perfect negotiation', () => {
   it('входящий offer → answer с поднятым битрейтом', async () => {

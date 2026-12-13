@@ -1,6 +1,6 @@
 'use client';
 
-import { cmpMid } from '@/lib/voice/mid';
+import { voiceTransceiver } from '@/lib/voice/mid';
 
 /**
  * RED (RFC 2198) для голоса в прямых звонках: каждый пакет несёт новый кадр
@@ -28,25 +28,6 @@ const isRed = (c: Codec) => c.mimeType.toLowerCase() === 'audio/red';
 export function redFirst(codecs: Codec[]): Codec[] | null {
   const red = codecs.filter(isRed);
   return red.length ? [...red, ...codecs.filter((c) => !isRed(c))] : null;
-}
-
-/**
- * Голосовой трансивер — аудио с наименьшим mid (см. lib/voice/mid.ts). До
- * первых переговоров mid нет ни у кого — тогда первый аудио: микрофон
- * добавляется в createPeer раньше всего остального.
- */
-function voiceTransceiver(pc: RTCPeerConnection): RTCRtpTransceiver | null {
-  const audio = pc
-    .getTransceivers()
-    .filter(
-      (t) =>
-        t.direction !== 'stopped' &&
-        t.currentDirection !== 'stopped' &&
-        t.receiver.track.kind === 'audio',
-    );
-  const withMid = audio.filter((t) => t.mid !== null);
-  if (withMid.length) return withMid.sort((a, b) => cmpMid(a.mid!, b.mid!))[0];
-  return audio[0] ?? null;
 }
 
 /** Поставить RED первым голосу. Звать перед каждым createOffer и createAnswer. */

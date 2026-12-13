@@ -5,6 +5,7 @@ import { getSocket } from '@/lib/socket';
 import { getIceServers } from '@/lib/config';
 import { tx } from '@/lib/i18n';
 import type { TransportHost, VoiceTransport } from '../types';
+import { voiceTransceiver } from '../mid';
 import { createSenders } from './senders';
 import { createMetrics } from './metrics';
 import { createNegotiation } from './negotiation';
@@ -191,9 +192,18 @@ export function createMeshTransport(host: TransportHost): VoiceTransport {
       host.addTile(peerId, name, e.streams[0], false);
       // Звук пускаем через микшер (раздельная громкость голоса/демонстрации),
       // видео остаётся на <video>; чужой элемент заглушён, чтобы не дублировать звук.
-      // Роль дорожки определяем по mid её transceiver'а — см. attachRemoteAudio.
-      if (e.track.kind === 'audio')
-        host.attachRemoteAudio(peerId, e.track, e.transceiver?.mid ?? null, e.streams[0] ?? null);
+      if (e.track.kind === 'audio') {
+        // Учитываем и трансиверы, чей ontrack ещё не пришёл. Неизвестный звук
+        // оставляем на прямом пути, сохраняя стерео.
+        const voice = voiceTransceiver(pc);
+        host.attachRemoteAudio(
+          peerId,
+          e.track,
+          e.transceiver?.mid ?? null,
+          e.streams[0] ?? null,
+          voice && voice === e.transceiver ? 'voice' : 'screen',
+        );
+      }
     };
 
     // Состояние соединения определяем по двум сигналам сразу: connectionState

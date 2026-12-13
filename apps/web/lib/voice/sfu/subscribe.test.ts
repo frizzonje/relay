@@ -36,7 +36,7 @@ function setup(opts: { gate?: Promise<void> } = {}) {
         consumer: {
           id: `c-${payload.producerId}`,
           producerId: payload.producerId,
-          kind: payload.producerId?.includes('audio') ? 'audio' : 'video',
+          kind: payload.producerId?.match(/:(mic|screen-audio)/) ? 'audio' : 'video',
           rtpParameters: {},
           source: payload.producerId?.split(':')[1],
         },
@@ -66,13 +66,34 @@ function setup(opts: { gate?: Promise<void> } = {}) {
     asked.filter((a) => a.event === 'consume').map((a) => a.payload.producerId);
   const byEvent = (event: string) =>
     asked.filter((a) => a.event === event).map((a) => a.payload) as Record<string, unknown>[];
-  return { subscriber, watch, consumed, asked: byEvent, transport };
+  return { subscriber, host, watch, consumed, asked: byEvent, transport };
 }
 
 const info = (peer: string, source: SfuProducerInfo['source']): SfuProducerInfo => ({
   id: `${peer}:${source}`,
   kind: source === 'mic' || source === 'screen-audio' ? 'audio' : 'video',
   source,
+});
+
+it('одиночный звук экрана сохраняет свою роль при появлении и уходе микрофона', async () => {
+  const { subscriber, host } = setup();
+  subscriber.addPeer('a', 'Аня');
+  await subscriber.consume('a', info('a', 'screen-audio'));
+  await subscriber.watch('a');
+  expect(host.attachRemoteAudio).toHaveBeenCalledWith(
+    'a',
+    expect.anything(),
+    '1',
+    expect.anything(),
+    'screen',
+  );
+  await subscriber.consume('a', info('a', 'mic'));
+  const mic = subscriber.entries().find((e) => e.source === 'mic')!.consumer.track;
+  expect(host.attachRemoteAudio).toHaveBeenCalledWith('a', mic, '0', expect.anything(), 'voice');
+  subscriber.producerClosed('a:mic');
+  expect(host.detachRemoteAudio).toHaveBeenCalledWith('a', mic);
+  expect(host.attachRemoteAudio).toHaveBeenCalledTimes(2);
+  expect(subscriber.entries().map((e) => e.source)).toEqual(['screen-audio']);
 });
 
 describe('трансляция по кнопке «Смотреть»', () => {

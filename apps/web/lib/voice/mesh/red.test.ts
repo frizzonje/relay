@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { voiceTransceiver } from '../mid';
 import { preferRedForVoice, redFirst } from './red';
 
 /**
@@ -48,6 +49,12 @@ describe('redFirst', () => {
     const upper = { ...red, mimeType: 'audio/RED' };
     expect(redFirst([opus, upper] as never)![0]).toBe(upper);
   });
+});
+
+it('без живого аудиотрансивера голос не назначается', () => {
+  expect(
+    voiceTransceiver(pcWith(transceiver('audio', '0', 'stopped'), transceiver('video', '1'))),
+  ).toBeNull();
 });
 
 describe('preferRedForVoice', () => {
