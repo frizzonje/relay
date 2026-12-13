@@ -3,6 +3,7 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import type { DmConversation } from '@relay/shared';
 import { Icon, type IconName } from '@/components/ui/icon';
+import { ClientLinks } from '@/components/layout/ClientLinks';
 import { Identicon } from '@/components/ui/Identicon';
 import { PresenceDot } from '@/components/ui/PresenceDot';
 import { cn } from '@/lib/utils';
@@ -207,6 +208,7 @@ function ToolbarRail({ targets }: { targets: Target[] }) {
         />
       ))}
       <RecentPeers />
+      <ClientLinks layout="rail" />
     </nav>
   );
 }
@@ -215,12 +217,18 @@ function ToolbarRail({ targets }: { targets: Target[] }) {
  * Сколько лиц показывать. Одно число на обе раскладки — «последние, с кем
  * говорил» не должно значить разное в зависимости от ширины экрана.
  *
- * Шесть — не вкус, а мера: в рейке две цели с разделителем занимают ~130px,
- * каждое лицо ещё 52, и на шестом она укладывается примерно в 440px; в полосе
- * на телефоне шесть лиц по 44px с зазорами — это 304px, то есть ровно та
- * ширина, что остаётся от 375 за вычетом полей.
+ * На телефоне шесть лиц по 44px с зазорами — это 304px. В невысоком окне
+ * компьютера листаются только лица, нижние кнопки остаются на месте.
  */
 const RECENT_PEERS = 6;
+
+// Подсказка выходит за границы прокрутки, как в ServerRail.
+function positionPeerTooltip(list: HTMLDivElement) {
+  const face = list.querySelector(':scope > :hover');
+  if (!face) return;
+  const rect = face.getBoundingClientRect();
+  list.style.setProperty('--peer-top', `${rect.top + rect.height / 2}px`);
+}
 
 /**
  * Стек лиц: с кем говорили последними.
@@ -245,9 +253,6 @@ function RecentPeers({ strip }: { strip?: boolean }) {
 
   if (strip) {
     return (
-      // Прокрутка по X здесь допустима: в рейке её запрещала всплывающая
-      // подсказка (`overflow` по одной оси делает `visible` по второй
-      // недостижимым), а на телефоне подсказки нет — ховера не бывает.
       // Полоса строго одна строка: разрастись во вторую значит съесть список
       // каналов, ради которого этот экран и открыт.
       <div className="-mx-2 mt-1.5 flex gap-1.5 overflow-x-auto border-t border-line px-2 pt-1.5">
@@ -263,7 +268,11 @@ function RecentPeers({ strip }: { strip?: boolean }) {
       {/* Разделитель появляется вместе с лицами: пустой он отчёркивал бы
           пустоту — на свежей установке рейка и так короткая. */}
       <span className="my-1 h-0.5 w-8 shrink-0 rounded-full bg-white/10" />
-      <div className="flex flex-col items-center gap-2">
+      <div
+        className="-my-1 flex min-h-0 w-full flex-col items-center gap-2 overflow-y-auto overscroll-contain py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        onPointerOver={(event) => positionPeerTooltip(event.currentTarget)}
+        onScroll={(event) => positionPeerTooltip(event.currentTarget)}
+      >
         {recent.map((c) => (
           <PeerFace key={c.slug} conversation={c} />
         ))}
@@ -359,7 +368,7 @@ function PeerFace({ conversation, strip }: { conversation: DmConversation; strip
           <span
             role="tooltip"
             className={cn(
-              'glass glass-3 pointer-events-none absolute right-full top-1/2 z-30 mr-3 -translate-y-1/2',
+              'glass glass-3 pointer-events-none fixed right-16 top-[var(--peer-top)] z-30 mr-1 -translate-y-1/2',
               'translate-x-[6px] scale-95 whitespace-nowrap px-3 py-1.5 text-[13px] font-semibold text-text-header opacity-0 shadow-xl',
               'transition-all duration-150 group-hover/face:translate-x-0 group-hover/face:scale-100 group-hover/face:opacity-100',
             )}
@@ -401,6 +410,7 @@ function ToolbarStrip({ targets }: { targets: Target[] }) {
             )}
           />
         ))}
+        <ClientLinks layout="strip" />
       </div>
       <RecentPeers strip />
     </nav>
