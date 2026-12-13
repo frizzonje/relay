@@ -14,6 +14,7 @@ import { useSetting } from '@/stores/config';
 import { useT, type MessageKey } from '@/lib/i18n';
 import { LinkDevicePanel } from '@/components/devices/LinkDevicePanel';
 import { NoticeBody } from '@/components/gates/BlockingNotice';
+import { ClientLinks } from '@/components/layout/ClientLinks';
 
 /**
  * Первый вход. Регистрации нет и быть не может: личность — это ключевая пара,
@@ -97,7 +98,7 @@ export function IdentityGate() {
   return (
     <Dialog open={open}>
       <DialogContent
-        className="max-w-[420px] overflow-hidden p-0"
+        className="max-w-[420px] overflow-x-hidden p-0"
         // Непропускаемо: без имени человек уже вошёл, но экран за окном — не
         // его, пока он не назвался; а из экрана беды закрытие не лечит ничего.
         onEscapeKeyDown={(e) => e.preventDefault()}
@@ -191,6 +192,7 @@ export function IdentityGate() {
             <p className="mt-3 text-[10px] leading-snug text-text-muted opacity-70">
               {t('identity.note')}
             </p>
+            <ClientLinks layout="entry" />
           </div>
         )}
       </DialogContent>

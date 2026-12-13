@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { motion, useAnimationControls } from 'framer-motion';
 import { Logo } from '@/components/ui/Logo';
+import { ClientLinks } from '@/components/layout/ClientLinks';
 import { Icon } from '@/components/ui/icon';
 import { useT } from '@/lib/i18n';
 import { apiUrl } from '@/lib/api-url';
@@ -121,6 +122,7 @@ export default function LoginPage() {
                 <p className="mt-3 text-[12.5px] text-text-muted">{t('login.capsLock')}</p>
               )}
             </div>
+            <ClientLinks layout="entry" />
           </div>
         </motion.div>
       </motion.div>
