@@ -29,11 +29,7 @@
       "project": ["src/**/*.ts"],
     },
     "apps/web": {
-      "entry": [
-        "app/**/*.{ts,tsx}",
-        "lib/voice/voice-smoothing.worklet.ts",
-        "{lib,stores,components}/**/*.test.{ts,tsx}",
-      ],
+      "entry": ["app/**/*.{ts,tsx}", "{lib,stores,components}/**/*.test.{ts,tsx}"],
       "project": ["{app,components,lib,stores}/**/*.{ts,tsx}"],
       // tailwindcss подключён из CSS (`@import 'tailwindcss'`), postcss — сам Next.
       "ignoreDependencies": ["tailwindcss", "postcss"],

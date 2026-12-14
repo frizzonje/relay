@@ -1,5 +1,6 @@
 'use client';
 
+import { isTextInputFocused } from '@/lib/input-focus';
 import { toast } from 'sonner';
 import { tx as msg } from '@/lib/i18n';
 import { mediaErrorText } from '@/lib/voice/device-error';
@@ -377,13 +378,6 @@ export async function setAutoGain(on: boolean) {
 // Пока режим включён, микрофон держим закрытым и открываем только на время
 // удержания пробела. Пробел игнорируем, когда фокус в поле ввода (чат/теги),
 // чтобы не воровать набор текста и не активировать кнопки.
-function pttTargetIsTextInput(): boolean {
-  const el =
-    typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-  if (!el) return false;
-  const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
-}
 
 // Открыть/закрыть микрофон на время удержания PTT. Общая часть для пробела
 // (окно в фокусе) и глобального хоткея десктоп-оболочки (desktopPtt). Флаг
@@ -423,7 +417,7 @@ function listenForPtt(on: boolean) {
 }
 
 function onPttKeyDown(e: KeyboardEvent) {
-  if (e.code !== 'Space' || e.repeat || pttTargetIsTextInput()) return;
+  if (e.code !== 'Space' || e.repeat || isTextInputFocused()) return;
   e.preventDefault();
   pttPress();
 }

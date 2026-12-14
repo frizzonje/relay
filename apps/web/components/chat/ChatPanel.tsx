@@ -161,9 +161,8 @@ export function ChatPanel() {
   const channels = useChannelsStore((s) => s.channels);
   const servers = useServersStore((s) => s.servers);
   const owner = useOwnerStore((s) => s.owner);
-  const channelServer = servers.find(
-    (sv) => sv.id === channels.find((c) => c.type === 'text' && c.slug === textRoom)?.serverId,
-  );
+  const textChannel = channels.find((c) => c.type === 'text' && c.slug === textRoom);
+  const channelServer = servers.find((sv) => sv.id === textChannel?.serverId);
   const moderated = channelServer?.moderated === true;
 
   const [text, setText] = useState('');

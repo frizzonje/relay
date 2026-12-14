@@ -170,6 +170,19 @@ describe('конфиг с бэка', () => {
 // ── горячие клавиши ───────────────────────────────────────────────────────
 
 describe('горячие клавиши', () => {
+  it('оставляет клавиши полям ввода и спискам выбора', async () => {
+    const { isTextInputFocused } = await import('./input-focus');
+    for (const tag of ['input', 'textarea', 'select', 'button']) {
+      const el = document.body.appendChild(document.createElement(tag));
+      try {
+        el.focus();
+        expect(isTextInputFocused(), tag).toBe(tag !== 'button');
+      } finally {
+        el.remove();
+      }
+    }
+  });
+
   it('комбинация не зависит от раскладки — берём code, а не символ', async () => {
     const { eventToCombo } = await import('./hotkeys');
     const e = new KeyboardEvent('keydown', { code: 'KeyM', ctrlKey: true, shiftKey: true });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fmtClock, fmtListWhen, fmtSince } from './format';
+import { fmtClock, fmtDayTime, fmtListWhen, fmtSince } from './format';
+import * as i18n from './i18n';
 
 /**
  * «Был в сети…» в списке устройств. Проверяется выбор единицы: час, показанный
@@ -9,7 +10,21 @@ import { fmtClock, fmtListWhen, fmtSince } from './format';
  */
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it('обновляет формат времени и даты при смене языка', () => {
+  const locale = vi.spyOn(i18n, 'getClientLocale');
+  const ts = new Date(2026, 7, 14, 17, 5).getTime();
+  const clock = { hour: '2-digit', minute: '2-digit' } as const;
+  for (const lang of ['en', 'ru', 'en'] as const) {
+    locale.mockReturnValue(lang);
+    expect(fmtClock(ts)).toBe(new Intl.DateTimeFormat(lang, clock).format(ts));
+    expect(fmtDayTime(ts)).toBe(
+      new Intl.DateTimeFormat(lang, { day: 'numeric', month: 'short', ...clock }).format(ts),
+    );
+  }
 });
 
 function at(iso: string, now: string): string {

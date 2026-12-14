@@ -18,7 +18,7 @@
 Zustand 5 / Tailwind v4 / Framer Motion (web), vitest 2 (юнит), Playwright 1.55 (e2e).
 
 **Спека:** [docs/plans/relay-2.0.md](relay-2.0.md) (продуктовое решение) +
-[reference/direct-messages/README.md](../../reference/direct-messages/README.md) (дизайн-референс,
+`reference/direct-messages/README.md` (дизайн-референс,
 интерактивный HTML рядом с ним).
 
 ## Глобальные ограничения

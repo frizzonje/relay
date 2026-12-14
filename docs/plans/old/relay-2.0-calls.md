@@ -22,7 +22,7 @@
 **Стек:** тот же, что в этапах A и C.
 
 **Спека:** [docs/plans/relay-2.0.md](relay-2.0.md) (раздел «Дозвон»),
-[reference/direct-messages/README.md](../../reference/direct-messages/README.md) (экраны 4–6,
+`reference/direct-messages/README.md` (экраны 4–6,
 кадры `2e`–`2g`).
 
 **Предыдущие этапы:** [relay-2.0-dm.md](relay-2.0-dm.md) — пропущенный звонок рисуется в

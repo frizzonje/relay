@@ -1,10 +1,12 @@
 # Разрез больших модулей — план
 
-> Отдельный план от [code-audit.md](code-audit.md): там ищем дерьмо внутри
-> файлов, здесь — режем файлы, которые держат несколько ответственностей.
-> Два модуля режутся своими фазами
-> [architecture-cleanup.md](architecture-cleanup.md) и здесь только
-> упоминаются: `signaling.gateway.ts` (фаза 2) и `lib/voice/index.ts` (фаза 3).
+[Контракт, каталог настроек и сервис чата](old/module-split-done.md) уже
+разделены. Для остальных модулей используем [чек-лист аудита](code-audit.md).
+Гейтвей и голосовую сессию ведём в [фазах 2 и 3](architecture-cleanup.md).
+
+На 14 декабря 2026 года `node tools/report-size.mjs` нашёл 23 файла длиннее
+300 строк кода из 354 и 22 функции длиннее 150 строк. В таблицах ниже
+сохранены исходные размеры для сравнения.
 
 ## Что считаем большим
 
@@ -44,8 +46,6 @@
 
 | Модуль | Код / всего | Разрез |
 | ------ | ----------- | ------ |
-| ✅ `packages/shared/src/index.ts` | 771 / 1849 | Разрезан чистым переносом (декларации дословно, импорты посчитаны по дереву разбора): `common.ts` (версия протокола, пределы, `Person`), `chat.ts`, `dm.ts`, `call.ts`, `presence.ts`, `registry.ts`, `voice.ts` (сигналинг mesh, гости, отказы), `http.ts` (ICE-конфиг, метрики, вход, загрузка), `events.ts` — только две карты событий; `BannedRelay` — к модерации. `index.ts` — реэкспорты соседних модулей и `export *` доменов. Самый большой домен — `chat.ts`, 387 строк вместе с комментариями. |
-| ✅ `packages/shared/src/settings.ts` | 1149 / 1574 | Разрезан чистым переносом: 13 групп каталога — `settings/catalog/<группа>.ts` (105 ключей в прежнем порядке, тексты дословно), типы — `settings/spec.ts`, единицы и потолки ввода — `settings/limits.ts`, разбор адресов и масок — `net.ts`, сборка `SETTINGS` и `validateSetting` — `settings/index.ts`. Самый большой файл — `catalog/voice.ts`, 145 строк. |
 | `apps/api/src/db/entities.ts` | 297 / 717 | По сущности на файл в `db/entities/` — принятая в TypeORM раскладка; `ENTITIES` в `index.ts`. Низкий приоритет: файл однородный, одна причина меняться. |
 | `apps/web/components/ui/icon.tsx` | 361 / 406 | Не режем: это таблица глифов. Исключение записывается в настройку `max-lines`. |
 
@@ -53,21 +53,20 @@
 
 | Модуль | Код / всего | Разрез |
 | ------ | ----------- | ------ |
-| `api/gateway/chat.service.ts` | 368 / 634 | Шаг 1 ✅ — чистые функции вынесены: `chat-rows.ts` (строка базы → реплика, `isUuid`), `chat-search.ts` (`searchTerms`, `tsquery`), `reactions.ts` (`knownReaction`, `toggleReaction`). Шаг 2 ✅ — сервисы: `pins.service.ts` (`pin`/`unpin`/`count`/`list`), `mentions.service.ts` (`mentionedIn`, `peopleByFingerprint`, `candidates`, `unreadCounts`); подсказка после `@` переехала из `ChatHandlers` в `Mentions.suggest`. Остаток — лента, поиск, запись; он и есть одна причина меняться. |
 | `api/gateway/chat.handlers.ts` | 444 / 782 | По тем же швам: обработчики поиска, пинов и упоминаний переезжают к своим сервисам; в `chat.handlers` остаются join/message/edit/remove/typing/react. Совпадает с целевой раскладкой фазы 2. |
 | `api/gateway/perimeter.ts` | 272 / 620 | Четыре независимых куска с собственным состоянием: лимитер (`allow*`, `spend`, токен-бакеты), замки серверов (`markUnlocked` … `noteUnlockSuccess`, кэш проверок пароля), гостевая дверь (`admit`, `isGuest`, `banGuest`, `guestBanned`), устройства (`deviceOf`, `rememberDevice`, `claimDevice`). `Perimeter` остаётся фасадом на время фазы 2. |
 | `api/gateway/voice-sessions.ts` | 304 / 723 | Комнаты звонков 1:1 (`openCallRoom`, `mayEnterCallRoom`, `resumeCall`, `endCall`) → `call-rooms.ts`; проекция присутствия (`presence`, `presenceFor`, `snapshotFor`, `broadcast`) → `voice-presence.ts`. Места и удержание — ядро, остаются. |
 | `api/gateway/registry.handlers.ts` | 362 / 569 | Серверы и каналы — две сущности с разными правилами прав: `servers.handlers.ts`, `channels.handlers.ts`. |
 | `api/gateway/signaling.gateway.ts` | 782 / 1153 | **Фаза 2** — гейтвей на модулях Nest. |
-| `sfu/gateway/sfu.gateway.ts` | 417 / 604 | Жизненный цикл сессии (connection, resume, парковка, release) → `sessions.ts`; медиа-обработчики остаются в гейтвее. Режется после починки гонок из code-audit (этап 1), не до. |
+| `sfu/gateway/sfu.gateway.ts` | 417 / 604 | Жизненный цикл сессии (connection, resume, парковка, release) → `sessions.ts`; медиа-обработчики остаются в гейтвее. Гонки из [этапа 1](old/code-audit-setup.md) исправлены. |
 
 ### Волна C — клиент: логика
 
 | Модуль | Код / всего | Разрез |
 | ------ | ----------- | ------ |
 | `web/components/providers/SocketProvider.tsx` | 432 / 783 | Сейчас это **один `useEffect` на ~700 строк** с 32 подписками. Разрез — по доменам: `lib/socket/bind-chat.ts`, `bind-voice.ts`, `bind-registry.ts`, `bind-dm.ts` (звонки и ЛС), `bind-admin.ts`. Каждый — `(socket) => unsubscribe`; провайдер собирает их и снимает при размонтировании. Тестировать их можно без React. |
-| `web/stores/admin.ts` | 380 / 610 | Помощник ack уходит в общий `request` (code-audit, этап 1); стор режется на срезы по вкладкам панели (настройки, люди, журнал, обслуживание). |
-| `web/lib/voice/mic.ts`, `camera.ts` | 363 / 602, 384 / 573 | Оба держат свой `readPref`/`writePref`/`chosen` поверх `localStorage` — в общий `lib/prefs.ts` (он уже есть). `camera.ts`: трансляция экрана (профили, режим, `retuneScreen`, предупреждения о потолке движка) → `screen.ts`, камера остаётся. `mic.ts`: шумовой гейт и метр → `mic-gate.ts`. |
+| `web/stores/admin.ts` | 380 / 610 | Запросы уже идут через общий `request`. Осталось разделить стор на срезы по вкладкам панели (настройки, люди, журнал, обслуживание). |
+| `web/lib/voice/mic.ts`, `camera.ts` | 363 / 602, 384 / 573 | Оба используют `lib/storage.ts`. `camera.ts`: трансляция экрана (профили, режим, `retuneScreen`, предупреждения о потолке движка) → `screen.ts`, камера остаётся. `mic.ts`: шумовой гейт и метр → `mic-gate.ts`. |
 | `web/lib/voice/sfu/index.ts` | 376 / 588 | Одна функция `createSfuTransport` на ~500 строк. Режется вместе с фазой 3, когда у транспорта появится явная машина состояний; до неё — только вынос `ask` в общий `request`. |
 | `web/lib/voice/index.ts` | 665 / 1156 | **Фаза 3** — машина состояний голосовой сессии. |
 

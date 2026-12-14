@@ -5,8 +5,8 @@
 
 | Файл | Строк | Что в нём |
 |---|---|---|
-| [`apps/api/src/gateway/signaling.gateway.ts`](../../apps/api/src/gateway/signaling.gateway.ts) | 2516 | 41 обработчик сокета: серверы, каналы, модерация, гости, голос, чат |
-| [`apps/web/lib/voice/index.ts`](../../apps/web/lib/voice/index.ts) | 2237 | микрофон, камера, экран, вывод звука, плитки, сессия звонка |
+| [`apps/api/src/gateway/signaling.gateway.ts`](../../../apps/api/src/gateway/signaling.gateway.ts) | 2516 | 41 обработчик сокета: серверы, каналы, модерация, гости, голос, чат |
+| [`apps/web/lib/voice/index.ts`](../../../apps/web/lib/voice/index.ts) | 2237 | микрофон, камера, экран, вывод звука, плитки, сессия звонка |
 
 Это не уборка ради красоты. Приоритет продукта — **стабильный разговор**, а
 следующая регрессия в нём приедет именно отсюда, и уже приезжала: забытый
@@ -135,13 +135,13 @@ guestListen 3  identity 2  bannedFrom 2
 
 | Файл | Строк | Чем владеет |
 |---|---|---|
-| [`socket-data.ts`](../../apps/api/src/gateway/socket-data.ts) | 78 | все 18 полей `client.data` + `AppSocket`/`AppServer` |
-| [`perimeter.ts`](../../apps/api/src/gateway/perimeter.ts) | 482 | личность, устройство, гость, замки, лимитер |
-| [`voice-sessions.ts`](../../apps/api/src/gateway/voice/voice-sessions.ts) | 399 | комната, транспорт, пропуск, мут, грейс, presence |
-| [`chat-sessions.ts`](../../apps/api/src/gateway/chat/chat-sessions.ts) | 136 | лента сокета, подпись, ростер |
-| [`directory.ts`](../../apps/api/src/gateway/directory.ts) | 150 | витрина реестра у каждого сокета + дебаунс рассылки |
-| [`moderation.ts`](../../apps/api/src/gateway/moderation/moderation.ts) | 121 | чья это власть и что бан делает с живыми сокетами |
-| [`mentions.ts`](../../apps/api/src/gateway/chat/mentions.ts) | 87 | кого назвали, кому сказать, сколько накопилось |
+| [`socket-data.ts`](../../../apps/api/src/gateway/socket-data.ts) | 78 | все 18 полей `client.data` + `AppSocket`/`AppServer` |
+| [`perimeter.ts`](../../../apps/api/src/gateway/perimeter.ts) | 482 | личность, устройство, гость, замки, лимитер |
+| [`voice-sessions.ts`](../../../apps/api/src/gateway/voice/voice-sessions.ts) | 399 | комната, транспорт, пропуск, мут, грейс, presence |
+| [`chat-sessions.ts`](../../../apps/api/src/gateway/chat/chat-sessions.ts) | 136 | лента сокета, подпись, ростер |
+| [`directory.ts`](../../../apps/api/src/gateway/directory.ts) | 150 | витрина реестра у каждого сокета + дебаунс рассылки |
+| [`moderation.ts`](../../../apps/api/src/gateway/moderation/moderation.ts) | 121 | чья это власть и что бан делает с живыми сокетами |
+| [`mentions.ts`](../../../apps/api/src/gateway/chat/mentions.ts) | 87 | кого назвали, кому сказать, сколько накопилось |
 
 Трёх последних в плане не было — они вылезли на шаге 5. Витрина реестра и
 дебаунс её рассылки нужны четырём файлам обработчиков; право модерировать
@@ -243,13 +243,13 @@ WebAudio входа. Наружу: `micStream()`, `setMic()`, `toggleMic()`,
 
 | Файл | Строк | Чем владеет |
 |---|---|---|
-| [`voice/mic.ts`](../../apps/web/lib/voice/mic.ts) | 581 | устройство, гейт, PTT, мут, анализатор своего микрофона |
-| [`voice/output.ts`](../../apps/web/lib/voice/output.ts) | 377 | AudioContext, мастер-гейн, звук пиров, устройство вывода |
-| [`voice/camera.ts`](../../apps/web/lib/voice/camera.ts) | 365 | камера и экран — один видео-слот на двоих |
-| [`voice/tiles.ts`](../../apps/web/lib/voice/tiles.ts) | 335 | плитки, роли собеседников, громкости, крупный план |
-| [`voice/speaking.ts`](../../apps/web/lib/voice/speaking.ts) | 122 | обводка «говорит сейчас» |
-| [`voice/device-error.ts`](../../apps/web/lib/voice/device-error.ts) | 34 | почему устройство не досталось — словами |
-| [`voice/diag.ts`](../../apps/web/lib/voice/diag.ts) | 22 | веха звонка в консоль и в серверный лог |
+| [`voice/mic.ts`](../../../apps/web/lib/voice/mic.ts) | 581 | устройство, гейт, PTT, мут, анализатор своего микрофона |
+| [`voice/output.ts`](../../../apps/web/lib/voice/output.ts) | 377 | AudioContext, мастер-гейн, звук пиров, устройство вывода |
+| [`voice/camera.ts`](../../../apps/web/lib/voice/camera.ts) | 365 | камера и экран — один видео-слот на двоих |
+| [`voice/tiles.ts`](../../../apps/web/lib/voice/tiles.ts) | 335 | плитки, роли собеседников, громкости, крупный план |
+| [`voice/speaking.ts`](../../../apps/web/lib/voice/speaking.ts) | 122 | обводка «говорит сейчас» |
+| [`voice/device-error.ts`](../../../apps/web/lib/voice/device-error.ts) | 34 | почему устройство не досталось — словами |
+| [`voice/diag.ts`](../../../apps/web/lib/voice/diag.ts) | 22 | веха звонка в консоль и в серверный лог |
 
 Отличий от плана два, и оба вылезли по дороге. **Порядок другой**: первыми
 уехали плитки и микшер, а не микрофон, — микрофону нужен `AudioContext`, и пока
@@ -263,7 +263,7 @@ WebAudio входа. Наружу: `micStream()`, `setMic()`, `toggleMic()`,
 `speaking → mic, output`, и никто не импортирует `voice.ts`. Публичный адрес у
 компонентов остался один — `@/lib/voice` реэкспортирует части.
 
-**Живой звонок наконец проверяется.** [`e2e/tests/voice.spec.ts`](../../e2e/tests/voice.spec.ts):
+**Живой звонок наконец проверяется.** [`e2e/tests/voice.spec.ts`](../../../e2e/tests/voice.spec.ts):
 двое в канале, метка задержки считается по `getStats` живого соединения (то есть
 медиа реально течёт — в прогоне видно `direct`, `↓76 ↑76 kbit/s`), мут доезжает
 до собеседника через presence, уход снимает плитку сразу. Микрофон — фальшивое
@@ -274,8 +274,8 @@ WebAudio входа. Наружу: `micStream()`, `setMic()`, `toggleMic()`,
 
 Двух самых дорогих проверок в списке ниже — смены транспорта посреди разговора
 и падения медиасервера — не было по одной причине: на стенде не было SFU.
-Теперь есть ([`infra/docker-compose.e2e.yml`](../../infra/docker-compose.e2e.yml)),
-и обе стоят: [`e2e/tests/sfu.spec.ts`](../../e2e/tests/sfu.spec.ts).
+Теперь есть ([`infra/docker-compose.e2e.yml`](../../../infra/docker-compose.e2e.yml)),
+и обе стоят: [`e2e/tests/sfu.spec.ts`](../../../e2e/tests/sfu.spec.ts).
 
 Медиасервер поднят **своим именем**, а не оверлеем к сервису `sfu` из
 `docker-compose.yml`: там он в host-сети (так дешевле сотня RTC-портов на живой
@@ -298,7 +298,7 @@ WebAudio входа. Наружу: `micStream()`, `setMic()`, `toggleMic()`,
 сервер, а лифт, тоннель и переезд с wifi на LTE. Проверок не было ни одной, хотя
 весь механизм вокруг неё (восстановление сессии socket.io, грейс на сервере,
 лестница восстановления в mesh) написан ровно под неё:
-[`e2e/tests/reconnect.spec.ts`](../../e2e/tests/reconnect.spec.ts).
+[`e2e/tests/reconnect.spec.ts`](../../../e2e/tests/reconnect.spec.ts).
 
 Тестов два, и разница между ними и есть суть. **Моргание** длиной в шесть
 секунд обязано остаться незамеченным — и остаётся: socket.io живёт на

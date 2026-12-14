@@ -186,9 +186,16 @@ export function createMetrics({
       dim();
       return;
     }
+    const byPeer = new Map<string, ConsumerEntry[]>();
+    for (const entry of subscriber.entries()) {
+      const tracks = byPeer.get(entry.peerId);
+      if (tracks) tracks.push(entry);
+      else byPeer.set(entry.peerId, [entry]);
+    }
+
     for (const peerId of subscriber.peerIds()) {
-      const mine = subscriber.entries().filter((e) => e.peerId === peerId);
-      if (mine.length === 0) {
+      const mine = byPeer.get(peerId);
+      if (!mine) {
         netHistory.delete(peerId); // ещё ничего не слушаем — мерить нечего
         continue;
       }

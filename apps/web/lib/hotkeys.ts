@@ -1,5 +1,6 @@
 'use client';
 
+import { isTextInputFocused } from '@/lib/input-focus';
 import { toggleMic, toggleSpeakers, leaveVoice } from '@/lib/voice';
 import { useUiStore } from '@/stores/ui';
 import { useHotkeysStore, type HotkeyAction } from '@/stores/hotkeys';
@@ -60,14 +61,6 @@ export function comboLabel(combo: string): string {
   return combo.split('+').map(prettyKey).join(' + ');
 }
 
-function isTextTarget(): boolean {
-  const el =
-    typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-  if (!el) return false;
-  const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
-}
-
 function run(action: HotkeyAction) {
   if (action === 'muteMic') toggleMic();
   else if (action === 'deafen') toggleSpeakers();
@@ -81,7 +74,7 @@ export function initHotkeys() {
   if (inited || typeof window === 'undefined') return;
   inited = true;
   window.addEventListener('keydown', (e) => {
-    if (e.repeat || isTextTarget()) return;
+    if (e.repeat || isTextInputFocused()) return;
     const combo = eventToCombo(e);
     if (!combo) return;
     const binds = useHotkeysStore.getState().binds;

@@ -1,14 +1,39 @@
 import { getClientLocale } from '@/lib/i18n';
 
+const CLOCK = { hour: '2-digit', minute: '2-digit' } as const;
+const SHORT_DATE = { day: 'numeric', month: 'short' } as const;
+const formatClock = dateFormatter(CLOCK);
+const formatShortDate = dateFormatter(SHORT_DATE);
+const formatDayTime = dateFormatter({ ...SHORT_DATE, ...CLOCK });
+
+function dateFormatter(options: Intl.DateTimeFormatOptions) {
+  // В длинной ленте достаточно одного форматтера на язык и формат.
+  const byLocale = new Map<string, Intl.DateTimeFormat>();
+  return (ts: number): string => {
+    const locale = getClientLocale();
+    let formatter = byLocale.get(locale);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat(locale, options);
+      byLocale.set(locale, formatter);
+    }
+    return formatter.format(ts);
+  };
+}
+
+function sameDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
 /**
  * Часы:минуты сообщения — форматом занимается Intl, а не мы: 24-часовой вид у
  * одних языков и AM/PM у других получаются сами, без записи в словарь.
  */
 export function fmtClock(ts?: number): string {
-  return new Intl.DateTimeFormat(getClientLocale(), {
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(ts || Date.now()));
+  return formatClock(ts || Date.now());
 }
 
 /**
@@ -17,12 +42,7 @@ export function fmtClock(ts?: number): string {
  * на вопрос «когда это было», ради которого поиск и открывали.
  */
 export function fmtDayTime(ts?: number): string {
-  return new Intl.DateTimeFormat(getClientLocale(), {
-    day: 'numeric',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(ts || Date.now()));
+  return formatDayTime(ts || Date.now());
 }
 
 /**
@@ -37,10 +57,6 @@ export function fmtListWhen(ts?: number): string {
   if (!ts) return '';
   const then = new Date(ts);
   const now = new Date();
-  const sameDay = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate();
 
   if (sameDay(then, now)) return fmtClock(ts);
 
@@ -52,10 +68,7 @@ export function fmtListWhen(ts?: number): string {
     return new Intl.RelativeTimeFormat(getClientLocale(), { numeric: 'auto' }).format(-1, 'day');
   }
 
-  return new Intl.DateTimeFormat(getClientLocale(), {
-    day: 'numeric',
-    month: 'short',
-  }).format(then);
+  return formatShortDate(ts);
 }
 
 /** Сколько времени в единице — от секунды к году. Порядок важен: ищем первую подходящую. */

@@ -24,7 +24,7 @@
 **Стек:** тот же, что в этапе A.
 
 **Спека:** [docs/plans/relay-2.0.md](relay-2.0.md) (продукт),
-[reference/direct-messages/README.md](../../reference/direct-messages/README.md) (модалка
+`reference/direct-messages/README.md` (модалка
 860×600, таблица личностей, две строки вкладок на мобиле), плюс решения ниже.
 
 **Предыдущий этап:** [relay-2.0-dm.md](relay-2.0-dm.md). Группа параметров `direct` управляет

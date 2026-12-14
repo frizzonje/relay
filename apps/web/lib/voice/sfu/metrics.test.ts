@@ -72,7 +72,7 @@ function setup(entries: ConsumerEntry[]) {
       vi.advanceTimersByTime(TICK_MS);
     }
   }
-  return { ask, restartIce, rebuild, run };
+  return { ask, restartIce, rebuild, run, setTileNet: host.setTileNet };
 }
 
 beforeEach(() => {
@@ -83,6 +83,18 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it('суммирует микрофон и звук экрана отдельно для каждого участника', async () => {
+  const { run, setTileNet } = setup([
+    audio('a', () => true),
+    audio('b', () => true),
+    { ...audio('screen-a', () => true), peerId: 'a', source: 'screen-audio' },
+  ]);
+  await run(TICK_MS);
+  // За 3 секунды каждая дорожка получила по 4000 байт.
+  expect(setTileNet).toHaveBeenCalledWith('a', expect.objectContaining({ recvKbps: 21 }));
+  expect(setTileNet).toHaveBeenCalledWith('b', expect.objectContaining({ recvKbps: 11 }));
 });
 
 describe('сторож тишины SFU', () => {
