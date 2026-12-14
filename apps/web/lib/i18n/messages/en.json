@@ -1228,6 +1228,7 @@
   "voice.toast.screenEnded": "Screen sharing ended.",
   "voice.toast.screenEngineCap": "Safari and the relay app for macOS capture the screen at most at {width}×{height} and {fps} fps, so {got} goes out instead of {want}. For full resolution and 60 fps, stream from Chrome.",
   "voice.toast.screenFailed": "Could not start sharing: {reason}.",
+  "voice.toast.screenPublishFailed": "Could not start the stream",
   "voice.toast.screenUnsupported": "Screen sharing is not available in this browser.",
   "voice.toast.serverBack": "The server is back.",
   "voice.toast.serverLost": "Lost the server. Reconnecting…",

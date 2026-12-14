@@ -223,6 +223,22 @@ export function meshScreenEncoding(
   };
 }
 
+export function screenProbe(profile: ScreenProfile, settings: MediaTrackSettings) {
+  const source = settings.height || profile.height;
+  const height = Math.min(source, profile.height);
+  const framerate = Math.min(settings.frameRate || profile.fps, profile.fps);
+  return {
+    width: Math.round(
+      settings.width && settings.height
+        ? settings.width / fitScale(source, profile.height)
+        : (height * 16) / 9,
+    ),
+    height,
+    framerate,
+    bitrate: fitBitrate(profile, height, framerate),
+  };
+}
+
 /** Что кодировщику беречь при нехватке канала или процессора. */
 export function screenDegradation(mode: ScreenMode): RTCDegradationPreference {
   return mode === 'fps' ? 'maintain-framerate' : 'maintain-resolution';

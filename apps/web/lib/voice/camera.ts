@@ -580,6 +580,14 @@ async function startScreen() {
   }, SCREEN_SETTLE_MS);
 }
 
+export function screenFailed(track: MediaStreamTrack) {
+  if (!screenOn || screenTrack !== track) return;
+  stopScreen();
+  around.announce();
+  around.syncStore();
+  toast.error(msg('voice.toast.screenPublishFailed'));
+}
+
 function stopScreen() {
   if (screenTrack) {
     screenTrack.onended = null;

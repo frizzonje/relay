@@ -33,9 +33,10 @@ describe('публикация своих дорожек', () => {
       screenOn: () => false,
       diag: vi.fn(),
     } as unknown as TransportHost;
+    const transport = { produce } as unknown as Transport;
     const publisher = createPublisher({
       host,
-      sendTransport: () => ({ produce }) as unknown as Transport,
+      sendTransport: () => transport,
       device: () => ({ canProduce: () => true }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
@@ -86,9 +87,10 @@ describe('трансляция и приоритеты', () => {
       screenDegradation: () => 'maintain-resolution',
       diag: vi.fn(),
     } as unknown as TransportHost;
+    const transport = { produce } as unknown as Transport;
     const publisher = createPublisher({
       host,
-      sendTransport: () => ({ produce }) as unknown as Transport,
+      sendTransport: () => transport,
       device: () => ({ canProduce: () => true, rtpCapabilities: { codecs } }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
@@ -137,7 +139,11 @@ describe('кодировщик трансляции', () => {
     getSettings: () => ({ height: 1440 }),
   } as unknown as MediaStreamTrack;
 
-  function setup(powerEfficient: boolean, failH264 = false) {
+  function setup(
+    powerEfficient: boolean,
+    failH264 = false,
+    codecs = [{ kind: 'video', mimeType: 'video/VP8' }, h264],
+  ) {
     vi.stubGlobal('navigator', {
       userAgent: 'Chrome/140',
       mediaCapabilities: {
@@ -162,22 +168,73 @@ describe('кодировщик трансляции', () => {
       screenAudioTrack: () => null,
       videoTrack: () => screen,
       screenOn: () => true,
+      screenFailed: vi.fn(),
       screenProfile: () => ({ height: 1440, fps: 30, bitrate: 8_000_000 }),
       screenDegradation: () => 'maintain-resolution',
       diag: vi.fn(),
     } as unknown as TransportHost;
+    const transport = { produce } as unknown as Transport;
     const publisher = createPublisher({
       host,
-      sendTransport: () => ({ produce }) as unknown as Transport,
+      sendTransport: () => transport,
       device: () =>
         ({
           canProduce: () => true,
-          rtpCapabilities: { codecs: [{ kind: 'video', mimeType: 'video/VP8' }, h264] },
+          rtpCapabilities: { codecs },
         }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
     return { publisher, produce, host };
   }
+
+  it('отрицательная оценка плавности исключает H264', async () => {
+    const { publisher, produce } = setup(true);
+    vi.mocked(navigator.mediaCapabilities.encodingInfo).mockResolvedValueOnce({
+      supported: true,
+      powerEfficient: true,
+      smooth: false,
+    } as MediaCapabilitiesEncodingInfo);
+    await publisher.syncVideo();
+    expect(produce.mock.calls[0][0].codec).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
+  it('отмена во время пробы исключает публикацию', async () => {
+    const { publisher, produce, host } = setup(true);
+    const pending = publisher.syncVideo();
+    publisher.closeAll();
+    await pending;
+    expect(produce).not.toHaveBeenCalled();
+    expect(host.screenFailed).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+  it('отказ после остановки не запускает запасной кодек', async () => {
+    const { publisher, produce, host } = setup(true);
+    produce.mockImplementationOnce(async () => {
+      publisher.closeProducer('screen');
+      throw new Error('stopped');
+    });
+    await publisher.syncVideo();
+    expect(produce).toHaveBeenCalledTimes(1);
+    expect(host.screenFailed).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+  it('исчерпав варианты, завершает только данный показ', async () => {
+    const { publisher, produce, host } = setup(true);
+    produce.mockRejectedValue(new Error('refused'));
+    await publisher.syncVideo();
+    expect(produce).toHaveBeenCalledTimes(2);
+    expect(host.screenFailed).toHaveBeenCalledWith(screen);
+    vi.unstubAllGlobals();
+  });
+  it('при единственном H264 не добавляет L1T3 и не повторяет его после отказа', async () => {
+    const { publisher, produce, host } = setup(false, false, [h264]);
+    produce.mockRejectedValue(new Error('refused'));
+    await publisher.syncVideo();
+    expect(produce).toHaveBeenCalledTimes(1);
+    expect(produce.mock.calls[0][0].encodings?.every((e) => !('scalabilityMode' in e))).toBe(true);
+    expect(host.screenFailed).toHaveBeenCalledWith(screen);
+    vi.unstubAllGlobals();
+  });
 
   it('аппаратный H264 есть — трансляция уходит им, без временных слоёв', async () => {
     const { publisher, produce } = setup(true);
@@ -245,9 +302,10 @@ describe('публикация, которую сняли на лету', () => 
       screenOn: () => false,
       diag: vi.fn(),
     } as unknown as TransportHost;
+    const transport = { produce } as unknown as Transport;
     const publisher = createPublisher({
       host,
-      sendTransport: () => ({ produce }) as unknown as Transport,
+      sendTransport: () => transport,
       device: () => ({ canProduce: () => true }) as unknown as Device,
       ask,
     });

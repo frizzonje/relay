@@ -5,6 +5,7 @@ import {
   meshScreenEncoding,
   parseSetup,
   resolveProfile,
+  screenProbe,
   setupBitrate,
   sfuScreenEncodings,
   type ProfileInput,
@@ -195,5 +196,25 @@ describe('кодировки', () => {
     expect(
       meshScreenEncoding({ height: 800, fps: 60, bitrate: 4_000_000 }, 1440).scaleResolutionDownBy,
     ).toBe(1.8);
+  });
+});
+it('проверяет кодек на реальном кадре с учётом масштаба и частоты', () => {
+  const p = { height: 1440, fps: 60, bitrate: 13_000_000 };
+  expect(screenProbe(p, { width: 1280, height: 800, frameRate: 30 })).toEqual({
+    width: 1280,
+    height: 800,
+    framerate: 30,
+    bitrate: 3_500_000,
+  });
+  expect(screenProbe(p, { width: 3840, height: 1600, frameRate: 120 })).toMatchObject({
+    width: 3456,
+    height: 1440,
+    framerate: 60,
+  });
+  expect(screenProbe(p, {})).toEqual({
+    width: 2560,
+    height: 1440,
+    framerate: 60,
+    bitrate: 13_000_000,
   });
 });

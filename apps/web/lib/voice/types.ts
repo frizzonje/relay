@@ -28,6 +28,7 @@ export interface TransportHost {
   videoTrack(): MediaStreamTrack | null;
   camOn(): boolean;
   screenOn(): boolean;
+  screenFailed(track: MediaStreamTrack): void;
   /** Тумблер «качество/ФПС» демонстрации — влияет на degradationPreference. */
   screenDegradation(): RTCDegradationPreference;
   /** Профиль трансляции: потолок кадра, кадров и битрейта (см. screen-profile.ts). */

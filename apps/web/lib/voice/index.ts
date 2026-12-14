@@ -57,6 +57,7 @@ import {
   isCamOn,
   isScreenOn,
   screenAudio,
+  screenFailed,
   screenDegradation,
   teardownVideo,
   transportChanged,
@@ -205,6 +206,7 @@ const host: TransportHost = {
   videoTrack: () => currentVideoTrack(),
   camOn: () => isCamOn(),
   screenOn: () => isScreenOn(),
+  screenFailed,
   screenDegradation: () => screenDegradation(),
   screenProfile: () => currentScreenProfile(),
 

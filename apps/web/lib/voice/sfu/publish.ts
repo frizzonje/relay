@@ -10,7 +10,7 @@ import { createSendSampler, readStats, worseUplink, type SendVideo } from '../st
 import { sfuScreenEncodings, type ScreenProfile } from '../screen-profile';
 import { createScreenTelemetry } from '../screen-telemetry';
 import { describeSender, setSenderParameters } from '../sender-params';
-import { isH264, pickScreenCodec } from './screen-codec';
+import { isH264, pickScreenCodec, screenCodecs } from './screen-codec';
 import {
   AUDIO_ENCODINGS,
   CAM_ENCODINGS,
@@ -164,6 +164,21 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       host.diag('sfu produce skipped', `${source} no transport`);
       return false;
     }
+    function current() {
+      if (
+        ticket.epoch !== epoch ||
+        ticket.life !== (lives.get(source) ?? 0) ||
+        track.readyState === 'ended' ||
+        !transport ||
+        transport.closed ||
+        transport !== sendTransport()
+      )
+        return false;
+      if (source === 'screen-audio') return host.screenOn() && host.screenAudioTrack() === track;
+      if (source === 'mic') return true;
+      return host.videoTrack() === track && host.screenOn() === (source === 'screen');
+    }
+    if (!current()) return false;
     if (track.kind === 'video' && !dev.canProduce('video')) {
       // Тихий отказ здесь — это и есть «звук есть, видео нет»: движок не нашёл
       // ни одного видеокодека роутера в своих send-возможностях (WebKit шлёт
@@ -171,6 +186,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       // консоль, и на сервер: иначе диагностируется только гаданием.
       console.error('[sfu] device cannot produce video — нет совпадающего кодека');
       host.diag('sfu no video codec', source);
+      if (source === 'screen') host.screenFailed(track);
       return false;
     }
     // Дорожка этой роли уже течёт (повторный вызов publishScreen и т.п.) —
@@ -181,31 +197,39 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       if (source === 'screen') await retuneScreen();
       return true;
     }
-    // Трансляции — аппаратный кодировщик, если он есть (см. screen-codec.ts).
-    const codec =
-      source === 'screen' ? await pickScreenCodec(dev, host.screenProfile()) : undefined;
-    // Пока движок отвечал про кодировщик, показ успели остановить: публиковать
-    // нечего, а опубликованная мёртвая дорожка висела бы у зрителей замёрзшим
-    // кадром до следующей сверки.
-    if (track.readyState === 'ended') return false;
-    if (codec) {
-      const ok = await produceWith(source, track, ticket, codec);
-      if (ok) return true;
-      // H264 не поднялся (движок передумал, отказал кодировщик) — трансляция
-      // важнее кодека: уходим, как раньше, на умолчании.
-      host.diag('sfu produce fallback', `${source} ${codec.mimeType} → default`);
+    if (source !== 'screen') return produceWith(source, track, transport, current);
+
+    const profile = host.screenProfile();
+    const settings = track.getSettings();
+    const codec = await pickScreenCodec(dev, profile, settings);
+    if (!current()) return false;
+    const { vp8, defaultCodec } = screenCodecs(dev);
+    const chosen = codec ?? defaultCodec;
+    host.diag(
+      'screen probe',
+      `${settings.width ?? '?'}x${settings.height ?? '?'}@${settings.frameRate ?? '?'} → ${chosen?.mimeType ?? 'default'}`,
+    );
+    if (await produceWith(source, track, transport, current, codec)) return true;
+    if (current() && isH264(chosen) && vp8) {
+      const fallback = defaultCodec === vp8 ? undefined : vp8;
+      host.diag(
+        'sfu produce fallback',
+        `screen ${chosen?.mimeType} → ${fallback?.mimeType ?? 'default'}`,
+      );
+      if (await produceWith(source, track, transport, current, fallback)) return true;
     }
-    return produceWith(source, track, ticket);
+    if (current()) host.screenFailed(track);
+    return false;
   }
 
   async function produceWith(
     source: SfuSource,
     track: MediaStreamTrack,
-    ticket: Ticket,
+    transport: Transport,
+    current: () => boolean,
     codec?: RtpCodecCapability,
   ): Promise<boolean> {
-    const transport = sendTransport();
-    if (!transport) return false;
+    if (!current()) return false;
     // appData уходит в `produce` на сервер — по нему остальные узнают роль
     // дорожки, а не гадают по порядку.
     const isScreen = source === 'screen';
@@ -241,14 +265,10 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
             ? { codecOptions: screenCodecOptions(host.screenProfile()) }
             : {}),
       });
-      if (ticket.epoch !== epoch) {
-        // Транспорт разобран: сервер забыл его вместе с producer'ами.
+      if (!current()) {
         producer.close();
-        return false;
-      }
-      if (ticket.life !== (lives.get(source) ?? 0) || track.readyState === 'ended') {
-        producer.close();
-        void ask('close-producer', { producerId: producer.id });
+        if (transport === sendTransport() && !transport.closed)
+          void ask('close-producer', { producerId: producer.id });
         return false;
       }
       producers.set(source, producer);
@@ -262,7 +282,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       // слышно», ровно та тишина, которую разбирают перезаходами. В нативной
       // оболочке консоли нет вовсе, так что веху обязан увидеть сервер.
       console.error(`[sfu] produce ${source} failed:`, err);
-      host.diag('sfu produce failed', `${source} ${String((err as Error)?.message ?? err)}`);
+      host.diag('sfu produce failed', `${source} ${err instanceof Error ? err.name : 'error'}`);
       return false;
     }
   }

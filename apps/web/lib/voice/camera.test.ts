@@ -151,3 +151,23 @@ describe('экран, пока открыт выбор источника', () =
     expect(camera.isScreenOn()).toBe(false);
   });
 });
+
+it('отказ публикации снимает только текущий показ со звуком', async () => {
+  const camera = await boot();
+  const pending = camera.toggleScreen();
+  const { track, resolve } = asked[0];
+  const audio = new FakeTrack();
+  audio.kind = 'audio';
+  resolve({
+    getVideoTracks: () => [track],
+    getAudioTracks: () => [audio],
+    getTracks: () => [track, audio],
+  });
+  await pending;
+  camera.screenFailed(new FakeTrack() as unknown as MediaStreamTrack);
+  expect(camera.isScreenOn()).toBe(true);
+  camera.screenFailed(track as unknown as MediaStreamTrack);
+  expect(call?.tracks).toEqual([]);
+  expect([track.readyState, audio.readyState]).toEqual(['ended', 'ended']);
+  expect(camera.isScreenOn()).toBe(false);
+});
