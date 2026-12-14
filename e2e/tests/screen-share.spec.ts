@@ -81,15 +81,18 @@ function sentLayers(page: Page) {
   return page.evaluate(async () => {
     const pcs = (window as unknown as { __pcs: RTCPeerConnection[] }).__pcs;
     const heights: Record<string, number> = {};
+    const codecs = new Set<string>();
     for (const pc of pcs) {
       if (pc.connectionState !== 'connected') continue;
-      (await pc.getStats()).forEach((r) => {
+      const stats = await pc.getStats();
+      stats.forEach((r) => {
         if (r.type === 'outbound-rtp' && r.kind === 'video' && r.frameHeight) {
           heights[r.rid ?? '-'] = r.frameHeight;
+          codecs.add(stats.get(r.codecId)?.mimeType ?? '');
         }
       });
     }
-    return heights;
+    return { heights, codecs: [...codecs] };
   });
 }
 
@@ -164,15 +167,18 @@ test('трансляция: два слоя, поток только по «См
 
   // Стример: два слоя, нижний ~720p, верхний крупнее, плашка с фактом.
   await expect
-    .poll(async () => Object.keys(await sentLayers(anya)).length, { timeout: 30_000 })
+    .poll(async () => Object.keys((await sentLayers(anya)).heights).length, { timeout: 30_000 })
     .toBe(2);
-  await expect(anya.getByText(/\d+p · \d+ fps · [\d.]+ Mbit\/s · VP8/)).toBeVisible({
+  await expect(
+    anya.getByRole('img', { name: /Sending .*\d+p · \d+ fps · [\d.]+ Mbit\/s/ }),
+  ).toBeVisible({
     timeout: 20_000,
   });
   // Имена слоям раздаёт mediasoup-client (r0, r1), так что — по высоте.
   const sent = await sentLayers(anya);
   console.log('слои стримера:', sent);
-  const [low, high] = Object.values(sent).sort((a, b) => a - b);
+  const [low, high] = Object.values(sent.heights).sort((a, b) => a - b);
+  expect(sent.codecs).toEqual([expect.stringMatching(/^video\/(VP8|H264)$/i)]);
   expect(low).toBeLessThanOrEqual(720);
   expect(high).toBeGreaterThan(low);
 
@@ -243,7 +249,7 @@ test('прямой канал: трансляция закрыта, пока з�
   await connected(boris);
 
   await anya.getByRole('button', { name: 'Share the screen' }).click();
-  await expect(anya.getByText(/nobody watching/)).toBeVisible({ timeout: 20_000 });
+  await expect(anya.getByText(/nobody watching/ii)).toBeVisible({ timeout: 20_000 });
 
   const watch = boris.getByRole('button', { name: 'Watch', exact: true });
   await expect(watch).toBeVisible({ timeout: 20_000 });
@@ -256,7 +262,9 @@ test('прямой канал: трансляция закрыта, пока з�
     .toBeGreaterThan(0);
   // Захват 2560×1440, потолок прямого канала — 720 строк.
   await expect.poll(async () => (await received(boris)).height, { timeout: 30_000 }).toBe(720);
-  await expect(anya.getByText(/720p · \d+ fps · [\d.]+ Mbit\/s/)).toBeVisible({ timeout: 20_000 });
+  await expect(
+    anya.getByRole('img', { name: /Sending .*720p · \d+ fps · [\d.]+ Mbit\/s/ }),
+  ).toBeVisible({ timeout: 20_000 });
 
   await tile(boris, her).hover();
   await boris.getByRole('button', { name: 'Stop watching' }).click();

@@ -6,13 +6,15 @@ import { gradeQuality, pingGrade } from '../quality';
 import { createScreenSendMeter, mergeSendVideo } from '../screen-send';
 import {
   netDelta,
-  readSendVideo,
+  createSendSampler,
+  type SendVideo,
   readStats,
   toHistory,
   worseUplink,
   type NetSnapshot,
   type StatsSnapshot,
 } from '../stats';
+import { createScreenTelemetry } from '../screen-telemetry';
 import type { Silence, SilenceFix } from './silence';
 
 /**
@@ -53,6 +55,7 @@ export interface MetricsDeps {
   inRoom(): boolean;
   /** Смотрит ли собеседник нашу трансляцию — только таким она и уходит. */
   receivesScreen(peerId: string): boolean;
+  watchingScreen(peerId: string): boolean;
   /** Починить связь, в которой звук был и пропал. Чинит лестница, не метрики. */
   repair(peerId: string, fix: SilenceFix): void;
 }
@@ -71,12 +74,20 @@ export function createMetrics({
   peers,
   inRoom,
   receivesScreen,
+  watchingScreen,
   repair,
 }: MetricsDeps): Metrics {
   const netHistory = new Map<string, NetSnapshot>();
   // Плашка своей трансляции: напрямую поток уходит каждому собеседнику свой,
   // и на плашке — их сумма, а не размер захвата.
   const sendMeter = createScreenSendMeter(host);
+  function connection(id: string, pc: RTCPeerConnection) {
+    const telemetry = createScreenTelemetry((event, detail) =>
+      host.diag(event, event === 'screen tx' ? `${id} ${detail}` : detail),
+    );
+    return { pc, telemetry, sampler: createSendSampler(), track: null as MediaStreamTrack | null };
+  }
+  const screens = new Map<string, ReturnType<typeof connection>>();
 
   /**
    * Один снимок с каждого соединения за тик — и три читателя на него.
@@ -89,16 +100,39 @@ export function createMetrics({
    */
   async function collect(table: Map<string, MetricsPeer>) {
     const snaps = new Map<string, StatsSnapshot>();
-    const sends: ReturnType<typeof readSendVideo>[] = [];
+    const sends: (SendVideo | null)[] = [];
     for (const [id, peer] of table) {
       if (!peer.connected) continue;
       try {
+        const track = host.screenOn() && receivesScreen(id) ? host.videoTrack() : null;
+        const watching = watchingScreen(id);
         const report = await peer.pc.getStats();
-        snaps.set(id, readStats(report));
+        if (!inRoom() || peers().get(id)?.pc !== peer.pc) continue;
+        const snap = readStats(report);
+        snaps.set(id, snap);
+        let state = screens.get(id);
+        if (!state || state.pc !== peer.pc) {
+          state = connection(id, peer.pc);
+          screens.set(id, state);
+          sendMeter.reset();
+        }
+        state.telemetry.rx(id, watching && watchingScreen(id) ? report : null, null);
         // Видео-sender в mesh общий у камеры и экрана: при идущей трансляции
         // исходящее видео — это она. Тем, кто не смотрит, она не уходит, а их
         // отчёт хранит застывшие цифры прошлого — его не считаем.
-        if (host.screenOn() && receivesScreen(id)) sends.push(readSendVideo(report));
+        if (state.track !== track) {
+          state.track = track;
+          state.sampler.reset();
+          state.telemetry.tx(null);
+          sendMeter.reset();
+        }
+        if (host.screenOn()) {
+          const send = track && track === host.videoTrack() && receivesScreen(id);
+          const sample = send ? state.sampler.read(report) : null;
+          state.telemetry.tx(send ? report : null);
+          snap.uplink = sample?.limit ?? 'ok';
+          sends.push(sample);
+        }
       } catch {
         /* getStats может кинуть на закрывающемся pc — пропускаем пира */
       }
@@ -215,10 +249,13 @@ export function createMetrics({
     },
 
     forget(peerId) {
+      screens.delete(peerId);
+      sendMeter.reset();
       netHistory.delete(peerId);
     },
 
     reset() {
+      screens.clear();
       netHistory.clear();
       sendMeter.reset();
       host.setScreenSend(null);

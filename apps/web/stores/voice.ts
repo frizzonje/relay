@@ -89,7 +89,7 @@ export interface TileSend {
   /** Исходящий битрейт трансляции (все слои), кбит/с; null — нет базы. */
   kbps: number | null;
   codec: string | null;
-  /** Кодирует видеокарта; null — движок не говорит. */
+  /** Признак энергоэффективности кодировщика (powerEfficientEncoder). Устройство неизвестно. */
   hardware: boolean | null;
   /** Что режет трансляцию прямо сейчас. */
   limit: UplinkStatus;

@@ -16,10 +16,11 @@ const send = (height: number, bytesSent: number, extra: Partial<SendVideo> = {})
 
 function setup(screenOn = true) {
   const setScreenSend = vi.fn();
+  const track = { getSettings: () => ({ height: 1440, frameRate: 59.9 }) };
   const host = {
     setScreenSend,
     screenOn: () => screenOn,
-    videoTrack: () => ({ getSettings: () => ({ height: 1440, frameRate: 59.9 }) }),
+    videoTrack: () => track,
     screenProfile: () => ({ height: 720, fps: 30, bitrate: 3_000_000 }),
   } as unknown as TransportHost;
   return { meter: createScreenSendMeter(host), setScreenSend };

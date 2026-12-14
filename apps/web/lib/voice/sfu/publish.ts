@@ -6,7 +6,7 @@ import type { UplinkStatus } from '@/stores/voice';
 import { setting } from '@/stores/config';
 import { SDP_START_BITRATE_KBPS } from '@/lib/voice/sdp';
 import type { TransportHost } from '../types';
-import { readSendVideo, readStats, worseUplink, type SendVideo } from '../stats';
+import { createSendSampler, readStats, worseUplink, type SendVideo } from '../stats';
 import { sfuScreenEncodings, type ScreenProfile } from '../screen-profile';
 import { createScreenTelemetry } from '../screen-telemetry';
 import { describeSender, setSenderParameters } from '../sender-params';
@@ -127,6 +127,12 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
   const ticketOf = (source: SfuSource): Ticket => ({ life: lives.get(source) ?? 0, epoch });
   // Что реально уходит с трансляции — по слоям, в серверный лог.
   const telemetry = createScreenTelemetry((event, detail) => host.diag(event, detail));
+
+  const sampler = createSendSampler();
+  function resetSample() {
+    sampler.reset();
+    telemetry.tx(null);
+  }
 
   async function produce(source: SfuSource, track: MediaStreamTrack): Promise<boolean> {
     const pending = inflight.get(source);
@@ -274,6 +280,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
   /** Закрыть свой producer и сказать серверу — иначе он останется висеть. */
   function closeProducer(source: SfuSource) {
+    if (source === 'screen') resetSample();
     lives.set(source, (lives.get(source) ?? 0) + 1);
     inflight.delete(source);
     const producer = producers.get(source);
@@ -299,7 +306,10 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     if (!wanted || !track) return;
     const existing = producers.get(wanted);
     if (existing) {
-      await existing.replaceTrack({ track }).catch(() => {});
+      if (existing.track !== track) {
+        if (wanted === 'screen') resetSample();
+        await existing.replaceTrack({ track }).catch(() => {});
+      }
     } else {
       await produce(wanted, track);
     }
@@ -371,6 +381,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
     closeAll() {
       epoch += 1;
+      resetSample();
       inflight.clear();
       producers.forEach((p) => p.close());
       producers.clear();
@@ -381,7 +392,8 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     async uplink() {
       let worst: UplinkStatus = 'ok';
       for (const producer of producers.values()) {
-        if (producer.kind !== 'video' || producer.closed) continue;
+        if (producer === producers.get('screen') || producer.kind !== 'video' || producer.closed)
+          continue;
         try {
           worst = worseUplink(worst, readStats(await producer.getStats()).uplink);
         } catch {
@@ -394,13 +406,15 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     async screenSend() {
       const producer = producers.get('screen');
       if (!producer || producer.closed) {
-        telemetry.tx(null);
+        resetSample();
         return null;
       }
       try {
+        const track = producer.track;
         const report = await producer.getStats();
+        if (producers.get('screen') !== producer || track !== producer.track) return null;
         telemetry.tx(report);
-        return readSendVideo(report);
+        return sampler.read(report);
       } catch {
         return null; // закрылся между тиками
       }

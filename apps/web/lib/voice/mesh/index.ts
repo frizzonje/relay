@@ -118,6 +118,7 @@ export function createMeshTransport(host: TransportHost): VoiceTransport {
         ]),
       ),
     inRoom: () => room !== null,
+    watchingScreen: (id) => streaming.has(id) && watching.has(id),
     receivesScreen: (peerId) => watchers.has(peerId),
     repair: (peerId, fix) => {
       const peer = peers.get(peerId);

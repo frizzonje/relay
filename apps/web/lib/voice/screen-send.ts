@@ -44,8 +44,14 @@ export function createScreenSendMeter(
   // Байты на прошлом тике — битрейт считается за интервал.
   let before: { bytes: number; at: number } | null = null;
 
+  let track: MediaStreamTrack | null = null;
   return {
     report(send, nobody = false) {
+      const current = host.screenOn() ? host.videoTrack() : null;
+      if (track !== current) {
+        before = null;
+        track = current;
+      }
       if (!host.screenOn()) {
         before = null;
         host.setScreenSend(null);
@@ -93,6 +99,7 @@ export function createScreenSendMeter(
     },
 
     reset() {
+      track = null;
       before = null;
     },
   };

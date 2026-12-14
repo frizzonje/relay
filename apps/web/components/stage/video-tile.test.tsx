@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { I18nProvider } from '@/lib/i18n';
 import type { VoiceTile } from '@/stores/voice';
 import { VideoTile } from './VideoTile';
 
@@ -57,7 +58,7 @@ function tile(stream: FakeStream): VoiceTile {
  * перерисовка с новым потоком и каждый уход плитки оставляли на живой дорожке
  * обработчик, который зовёт setState у размонтированного компонента.
  */
-describe('VideoTile track listeners', () => {
+describe('VideoTile', () => {
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 
@@ -75,6 +76,49 @@ describe('VideoTile track listeners', () => {
   });
 
   afterEach(() => host.remove());
+
+  const local = {
+    ...tile(new FakeStream([new FakeTrack()])),
+    isLocal: true,
+    screen: true,
+    send: { height: 1080, fps: 59, kbps: 8200, codec: 'H264', hardware: true, limit: 'cpu' },
+  } satisfies VoiceTile;
+
+  it('keeps codec and limit in the accessible tooltip, outside the send rate', () => {
+    act(() => root.render(<VideoTile tile={local} focused={false} />));
+    const badge = host.querySelector<HTMLElement>('[role="img"]');
+    expect(badge?.textContent).toBe('1080p · 59 fps · 8.2 Mbit/s');
+    expect(badge?.tabIndex).toBe(0);
+    expect(badge?.getAttribute('aria-label')).toMatch(/Sending.*H264.*CPU overload/);
+    expect(host.querySelector('[role="tooltip"]')?.textContent).toMatch(
+      /Sending.*H264.*CPU overload/,
+    );
+    act(() => root.unmount());
+  });
+
+  it('localizes the send rate and replaces it entirely when idle or no longer sending', () => {
+    document.cookie = 'relay-lang=ru';
+    const render = (send?: VoiceTile['send']) =>
+      act(() =>
+        root.render(
+          <I18nProvider locale="ru">
+            <VideoTile tile={{ ...local, send }} focused={false} />
+          </I18nProvider>,
+        ),
+      );
+    try {
+      render(local.send);
+      expect(host.textContent).toContain('1080p · 59 к/с · 8,2 Мбит/с');
+      render({ ...local.send, idle: true });
+      expect(host.textContent).toContain('Никто не смотрит');
+      expect(host.textContent).not.toMatch(/1080|59|8,2|H264/);
+      render();
+      expect(host.textContent).not.toMatch(/Никто не смотрит|720p/);
+    } finally {
+      act(() => root.unmount());
+      document.cookie = 'relay-lang=; Max-Age=0';
+    }
+  });
 
   it('unmounting the tile removes its listeners from a still-live track', () => {
     const track = new FakeTrack();

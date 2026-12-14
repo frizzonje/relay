@@ -19,7 +19,7 @@ import {
 import { useAudioUnlockStore } from '@/stores/audio-unlock';
 import { useVoiceStore, type TileNet, type TileSend, type VoiceTile } from '@/stores/voice';
 import { useDismiss } from '@/lib/use-dismiss';
-import { useT } from '@/lib/i18n';
+import { useLocale, useT } from '@/lib/i18n';
 import type { MessageKey } from '@/lib/i18n';
 
 // WebKit (Safari/WKWebView) до сих пор отдаёт Fullscreen API только под
@@ -426,37 +426,57 @@ function StreamCover({ tile, phase }: { tile: VoiceTile; phase: 'offered' | 'loa
  */
 function SendBadge({ send }: { send: TileSend }) {
   const t = useT();
-  const parts = send.height ? [`${send.height}p`] : [];
-  if (send.fps != null) parts.push(t('tile.send.fps', { fps: send.fps }));
-  if (send.kbps != null) parts.push(t('tile.send.mbps', { mbps: (send.kbps / 1000).toFixed(1) }));
-  if (send.codec) parts.push(send.codec);
-  if (send.hardware != null) parts.push(t(send.hardware ? 'tile.send.hw' : 'tile.send.sw'));
-  // Некому отправлять — из канала не уходит ничего, и плашка не делает вид,
-  // что идёт эфир: только размер захвата и прямая пометка.
-  if (send.idle) parts.push(t('tile.send.idle'));
-  const limited = send.limit !== 'ok';
+  const locale = useLocale();
+  const limited = !send.idle && send.limit !== 'ok';
+  const picture = send.idle
+    ? t('tile.send.idle')
+    : [send.height && `${send.height}p`, send.fps != null && t('tile.send.fps', { fps: send.fps })]
+        .filter(Boolean)
+        .join(' · ');
+  const rate =
+    !send.idle && send.kbps != null
+      ? t('tile.send.mbps', {
+          mbps: (send.kbps / 1000).toLocaleString(locale, {
+            minimumFractionDigits: 1,
+            maximumFractionDigits: 1,
+          }),
+        })
+      : null;
+  const details = send.idle
+    ? t('tile.send.idle.title')
+    : [t('tile.send.title'), send.codec, send.limit !== 'ok' && t(UPLINK_PILL[send.limit].short)]
+        .filter(Boolean)
+        .join(' · ');
+
   return (
-    <div
-      title={t(
-        send.idle
-          ? 'tile.send.idle.title'
-          : limited
-            ? UPLINK_PILL[send.limit as 'cpu' | 'bandwidth'].title
-            : 'tile.send.title',
-      )}
-      className={cn(
-        'absolute right-2.5 top-2.5 z-[2] flex items-center gap-1.5 rounded-[8px] bg-black/55 px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.08em] tabular-nums backdrop-blur-[6px]',
-        limited ? 'text-warn' : 'text-text-muted',
-      )}
-    >
-      <span
+    <div className="group/send absolute right-2.5 top-2.5 z-[3]">
+      <div
+        role="img"
+        tabIndex={0}
+        aria-label={[details, picture, rate].filter(Boolean).join(' · ')}
         className={cn(
-          'h-1.5 w-1.5 rounded-full',
-          !send.idle && 'motion-safe:animate-pulse',
-          send.idle ? 'bg-text-faint' : limited ? 'bg-warn' : 'bg-danger',
+          'flex items-center gap-1.5 whitespace-nowrap rounded-[8px] bg-black/55 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums outline-none backdrop-blur-[6px] focus-visible:ring-2 focus-visible:ring-white/60',
+          limited ? 'text-warn' : 'text-text-muted',
         )}
-      />
-      {parts.join(' · ')}
+      >
+        <span
+          className={cn(
+            'h-1.5 w-1.5 rounded-full',
+            !send.idle && 'motion-safe:animate-pulse',
+            send.idle ? 'bg-text-faint' : limited ? 'bg-warn' : 'bg-danger',
+          )}
+        />
+        <span>
+          {picture}
+          {rate && <span className="@max-[18rem]:hidden"> · {rate}</span>}
+        </span>
+      </div>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute right-0 top-[calc(100%+8px)] w-max max-w-[min(240px,90cqw)] rounded-lg border border-white/10 bg-bg-elev/95 px-2.5 py-2 text-[12px] text-white opacity-0 shadow-lg backdrop-blur transition-opacity group-hover/send:opacity-100 group-focus-within/send:opacity-100"
+      >
+        {details}
+      </span>
     </div>
   );
 }
@@ -833,7 +853,7 @@ export const VideoTile = memo(function VideoTile({
       tabIndex={0}
       aria-label={t(focused ? 'tile.collapse' : 'tile.expand', { name: tile.name })}
       className={cn(
-        'group relative aspect-video cursor-zoom-in overflow-hidden rounded-[11px] border border-line bg-media outline-none transition-[border-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-line-strong',
+        '@container group relative aspect-video cursor-zoom-in overflow-hidden rounded-[11px] border border-line bg-media outline-none transition-[border-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-line-strong',
         // Своя плитка — чуть более светлая рамка (раздел 02 референса).
         tile.isLocal && !speaking && 'border-[1.5px] border-[rgba(215,219,224,0.35)]',
         // «Говорит сейчас» — обводка в наш зелёный (--color-ok, #46c17f) с мягким
@@ -940,8 +960,8 @@ export const VideoTile = memo(function VideoTile({
         <div className="absolute right-2.5 top-2.5 z-[2] rounded-[8px] bg-black/65 px-2.5 py-1 text-xs font-semibold text-text-dim backdrop-blur-[6px]">
           {t(tile.state)}
         </div>
-      ) : tile.isLocal && tile.screen && tile.send ? (
-        <SendBadge send={tile.send} />
+      ) : tile.isLocal && tile.screen ? (
+        tile.send && <SendBadge send={tile.send} />
       ) : quality !== 'tile.quality.audio' ? (
         <div className="absolute right-2.5 top-2.5 z-[2] rounded-[8px] bg-black/55 px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-text-muted backdrop-blur-[6px]">
           {videoRes ?? t(quality)}
@@ -965,7 +985,7 @@ export const VideoTile = memo(function VideoTile({
 
       {/* Предупреждение о своём аплинке: в mesh исходящий канал — частое узкое
           место, а «палочки» показывают только входящее от собеседников. */}
-      {tile.isLocal && uplink !== 'ok' && (
+      {tile.isLocal && !tile.screen && uplink !== 'ok' && (
         <div
           title={t(UPLINK_PILL[uplink].title)}
           className="absolute bottom-2 right-2 z-[3] flex items-center gap-1 rounded-[8px] bg-warn/90 px-2 py-1 text-[11px] font-bold text-black backdrop-blur-[6px]"

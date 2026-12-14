@@ -335,8 +335,9 @@ export function createMetrics({
       // Палочки — до сторожа: сторож чинит связь, и после его ступени снимок
       // этого тика описывал бы дорожки, которых уже нет.
       updatePeerQuality(rtt, snaps);
-      host.setUplink(await uplink());
-      sendMeter.report(await screenSend());
+      const send = await screenSend();
+      host.setUplink(send?.limit ?? (await uplink()));
+      sendMeter.report(send);
       await monitorAudioFlow(snaps);
     },
 

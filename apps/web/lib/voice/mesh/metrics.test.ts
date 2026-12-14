@@ -38,6 +38,7 @@ describe('mesh metrics tick', () => {
       silence,
       peers: () => new Map(table),
       inRoom: () => room,
+      watchingScreen: () => false,
       receivesScreen: () => false,
       repair: vi.fn(),
     });
