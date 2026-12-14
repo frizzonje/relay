@@ -4,7 +4,7 @@ import { useSyncExternalStore } from 'react';
 import { motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { springTab } from '@/lib/motion';
-import { useT, type MessageKey } from '@/lib/i18n';
+import { useLocale, useT, type MessageKey } from '@/lib/i18n';
 import { useVoiceStore } from '@/stores/voice';
 import { useSetting } from '@/stores/config';
 import { setScreenMode, setScreenSetup } from '@/lib/voice';
@@ -168,6 +168,7 @@ function ModeCard({
   engine: EngineCap | null;
 }) {
   const t = useT();
+  const locale = useLocale();
   const setups = useVoiceStore((s) => s.screenSetups);
   const setup = setups[mode];
   // Что реально уйдёт через медиасервер — с потолками владельца.
@@ -218,7 +219,10 @@ function ModeCard({
             {t('settings.stream.summary', {
               height: live.height,
               fps: live.fps,
-              mbps: (live.bitrate / 1_000_000).toFixed(1),
+              mbps: (live.bitrate / 1_000_000).toLocaleString(locale, {
+                minimumFractionDigits: 1,
+                maximumFractionDigits: 1,
+              }),
             })}
           </span>
           {live.height < setup.height && (

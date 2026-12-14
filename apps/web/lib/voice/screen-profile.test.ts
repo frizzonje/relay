@@ -232,3 +232,20 @@ it('один поток личного звонка ограничен влад�
     bitrate: 4_000_000,
   });
 });
+it.each([
+  [1080, 8_500_000],
+  [1440, 13_000_000],
+])('Плавность %ip60: бюджет основного потока и ограничение захватом', (height, bitrate) => {
+  const input = withSetup('fps', height, 60);
+  expect(resolveProfile(input).bitrate).toBe(bitrate);
+  const capped = resolveProfile({ ...input, maxBitrate: 9_000_000 });
+  expect(capped.bitrate).toBe(Math.min(bitrate, 9_000_000));
+  expect(sfuScreenEncodings(capped, 800, 30)[1].maxBitrate).toBe(3_500_000);
+});
+it('для 1440p60 SFU отправляет до 14,5 Мбит/с, личный звонок — до 13', () => {
+  const p = resolveProfile(withSetup('fps', 1440, 60));
+  expect(sfuScreenEncodings(p, 1440, 60).map((layer) => layer.maxBitrate)).toEqual([
+    1_500_000, 13_000_000,
+  ]);
+  expect(meshScreenEncoding(p, 1440, 60).maxBitrate).toBe(13_000_000);
+});
