@@ -57,7 +57,7 @@ export interface ProfileInput {
   mode: ScreenMode;
   /** Выбор человека под каждый режим (вкладка «Трансляция»). */
   setups: Readonly<Record<ScreenMode, ScreenSetup>>;
-  transport: 'mesh' | 'sfu';
+  transport: 'mesh' | 'sfu' | 'call';
   /** Потолки инсталляции: `voice.screenMaxHeight` и `voice.screenBitrateKbps`. */
   maxHeight: number;
   maxBitrate: number;

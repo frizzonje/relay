@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { answeringWith } from '@/lib/testing/socket';
+import { useConfigStore } from '@/stores/config';
 
 /**
  * Mesh-транспорт целиком, через публичный API дирижёра (`lib/voice/index.ts`).
@@ -81,16 +82,22 @@ class FakePC {
   }
   addTrack(t: unknown) {
     this.tracks.push(t);
+    let encodings: RTCRtpEncodingParameters[] = [{}];
     const sender = {
       track: t,
+      getParameters: () => ({ encodings: structuredClone(encodings) }),
+      setParameters: async (params: RTCRtpSendParameters) => {
+        encodings = params.encodings;
+      },
       replaceTrack: async (next: unknown) => {
+        await Promise.resolve();
         sender.track = next;
       },
     };
     this.senders.push(sender);
     return sender;
   }
-  senders: { track: unknown }[] = [];
+  senders: { track: unknown; getParameters(): { encodings: RTCRtpEncodingParameters[] } }[] = [];
   getSenders() {
     return [];
   }
@@ -210,6 +217,37 @@ it('экран с mid 10 приходит раньше голоса с mid 2', a
 });
 
 describe('mesh — perfect negotiation', () => {
+  it.each([
+    ['voice:dm-0123456789abcdef01234567', 20_000],
+    ['voice:болталка', 8000],
+    ['room1', 8000],
+  ] as const)('первый offer и answer в %s учитывают вид комнаты', async (room, max) => {
+    await voice.joinVoice(room, 'Канал');
+    await fire('peers', [{ id: 'aaa', name: 'A' }]);
+    const pc = FakePC.instances[0];
+    await pc.onnegotiationneeded?.();
+    expect(pc.localDescription?.sdp).toContain(`x-google-max-bitrate=${max}`);
+    await fire('answer', { from: 'aaa', sdp: { type: 'answer', sdp: VIDEO_SDP } });
+    await fire('offer', { from: 'aaa', sdp: { type: 'offer', sdp: VIDEO_SDP } });
+    expect(pc.localDescription?.type).toBe('answer');
+    expect(pc.localDescription?.sdp).toContain(`x-google-max-bitrate=${max}`);
+  });
+
+  it('минимум в общем видеослоте не выше разрешённого ни камере, ни экрану', async () => {
+    const { apply, settings } = useConfigStore.getState();
+    apply({ 'voice.videoBitrateKbps': 500, 'voice.screenBitrateKbps': 1000 });
+    try {
+      await voice.joinVoice('voice:dm-0123456789abcdef01234567', 'Звонок');
+      await fire('peers', [{ id: 'aaa' }]);
+      const pc = FakePC.instances[0];
+      await pc.onnegotiationneeded?.();
+      expect(pc.localDescription?.sdp).toContain('x-google-min-bitrate=500');
+      expect(pc.localDescription?.sdp).toContain('x-google-max-bitrate=20000');
+    } finally {
+      apply(settings);
+    }
+  });
+
   it('входящий offer → answer с поднятым битрейтом', async () => {
     sockets.id = 'aaa'; // 'aaa' < 'zzz' ⇒ мы «вежливые»
     await voice.joinVoice('room1', 'Канал 1');
@@ -393,6 +431,150 @@ describe('mesh — трансляция по кнопке «Смотреть»',
     addEventListener: vi.fn(),
     stop: vi.fn(),
   };
+
+  function cameraStream() {
+    const camera = { ...screenTrack, getSettings: () => ({ height: 720 }) };
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce({
+      getVideoTracks: () => [camera],
+    } as unknown as MediaStream);
+    return camera;
+  }
+
+  it('в личном звонке камера, экран и снова камера используют один sender с текущими пределами', async () => {
+    await voice.joinVoice('voice:dm-0123456789abcdef01234567', 'Звонок');
+    cameraStream();
+    await voice.toggleCamera();
+    await fire('peers', [{ id: 'aaa' }]);
+    const pc = FakePC.instances[0];
+    await pc.onnegotiationneeded?.();
+    await fire('answer', { from: 'aaa', sdp: { type: 'answer', sdp: VIDEO_SDP } });
+    const [sender] = sentVideo(pc);
+    expect(sender.getParameters().encodings).toMatchObject([{ maxBitrate: 2_500_000 }]);
+    const screen = { ...screenTrack, getSettings: () => ({ height: 2160, frameRate: 60 }) };
+    Object.assign(navigator.mediaDevices, {
+      getDisplayMedia: async () => ({ getVideoTracks: () => [screen], getAudioTracks: () => [] }),
+    });
+    await voice.toggleScreen();
+    await fire('screen-watch', { from: 'aaa', on: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sender.track).toBe(screen);
+    expect(sender.getParameters().encodings).toMatchObject([
+      { maxBitrate: 8_000_000, maxFramerate: 30, scaleResolutionDownBy: 1.5 },
+    ]);
+    voice.setScreenMode('fps');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sender.getParameters().encodings).toMatchObject([
+      { maxBitrate: 8_500_000, maxFramerate: 60, scaleResolutionDownBy: 2 },
+    ]);
+    const camera = cameraStream();
+    await voice.toggleCamera();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentVideo(pc)).toEqual([sender]);
+    expect(sender.track).toBe(camera);
+    expect(sender.getParameters().encodings).toEqual([
+      { maxBitrate: 2_500_000, scaleResolutionDownBy: 1 },
+    ]);
+    expect(emitted('offer')).toHaveLength(1);
+    voice.setScreenMode('quality');
+  });
+
+  describe('предпочтение H.264 у новой трансляции в звонке', () => {
+    const vp8 = { mimeType: 'video/VP8', clockRate: 90000 };
+    const rtx = { mimeType: 'video/rtx', clockRate: 90000 };
+    const h264 = { mimeType: 'video/H264', clockRate: 90000 };
+    const codecs = [vp8, rtx, h264];
+    const supported = { supported: true, powerEfficient: true };
+    const encodingInfo = vi.fn(async () => supported);
+
+    afterEach(() => {
+      vi.stubGlobal('RTCRtpSender', undefined);
+      Reflect.deleteProperty(navigator, 'mediaCapabilities');
+      encodingInfo.mockClear();
+    });
+
+    async function share(reject = false) {
+      Object.assign(navigator, { mediaCapabilities: { encodingInfo } });
+      vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs }) });
+      sockets.id = '000'; // уступаем встречному offer
+      await voice.joinVoice('voice:dm-0123456789abcdef01234567', 'Звонок');
+      await fire('peers', [{ id: 'aaa' }]);
+      const pc = FakePC.instances[0];
+      Object.assign(navigator.mediaDevices, {
+        getDisplayMedia: async () => ({
+          getVideoTracks: () => [screenTrack],
+          getAudioTracks: () => [],
+        }),
+      });
+      await voice.toggleScreen();
+      await fire('screen-watch', { from: 'aaa', on: true });
+      const order = { current: codecs, atOffer: [] as typeof codecs };
+      const transceiver = {
+        mid: null,
+        sender: sentVideo(pc)[0],
+        receiver: { track: { kind: 'video' } },
+        setCodecPreferences: (ordered: typeof codecs) => {
+          if (reject) throw new Error('unsupported');
+          order.current = ordered;
+        },
+      };
+      pc.getTransceivers = () => [transceiver];
+      const createOffer = pc.createOffer;
+      pc.createOffer = async () => {
+        order.atOffer = order.current;
+        return createOffer();
+      };
+      return { pc, order };
+    }
+
+    it.each([true, false])(
+      'перед offer сохраняет остальные кодеки, отказ API = %s',
+      async (reject) => {
+        const { pc, order } = await share(reject);
+        await pc.onnegotiationneeded?.();
+        expect(order.atOffer).toEqual(reject ? codecs : [h264, vp8, rtx]);
+        expect(encodingInfo).toHaveBeenCalledWith(
+          expect.objectContaining({
+            video: expect.objectContaining({ contentType: 'video/H264', height: 720 }),
+          }),
+        );
+        expect(emitted('offer')).toHaveLength(1);
+      },
+    );
+
+    function holdProbe() {
+      let finish!: () => void;
+      encodingInfo.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve(supported);
+        }),
+      );
+      return finish;
+    }
+
+    it('зависшая проба кодека не задерживает переговоры и не меняет порядок позже', async () => {
+      const finish = holdProbe();
+      const { pc, order } = await share();
+      const pending = pc.onnegotiationneeded?.();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(emitted('offer')).toHaveLength(1);
+      expect(order.atOffer).toEqual(codecs);
+      finish();
+      await pending;
+      expect(order.current).toEqual(codecs);
+    });
+
+    it('встречный offer во время пробы получает ответ без лишнего offer', async () => {
+      const finish = holdProbe();
+      const { pc, order } = await share();
+      const pending = pc.onnegotiationneeded?.();
+      await fire('offer', { from: 'aaa', sdp: { type: 'offer', sdp: VIDEO_SDP } });
+      finish();
+      await pending;
+      expect(emitted('answer')).toHaveLength(1);
+      expect(emitted('offer')).toHaveLength(0);
+      expect(order.current).toEqual(codecs);
+    });
+  });
 
   it('зритель: показ собеседника предлагается, «Смотреть» просит его у стримера', async () => {
     await callWith('aaa');

@@ -1,9 +1,15 @@
 'use client';
 
-import { boostVideoBitrate, boostAudioBitrate, OPUS_MAX_BITRATE } from '@/lib/voice/sdp';
+import {
+  boostVideoBitrate,
+  boostAudioBitrate,
+  OPUS_MAX_BITRATE,
+  SDP_MIN_BITRATE_KBPS,
+} from '@/lib/voice/sdp';
 import { setting } from '@/stores/config';
 import type { TransportHost } from '../types';
 import { meshScreenEncoding } from '../screen-profile';
+import { preferH264 } from '../screen-codec';
 import { describeSender, setSenderParameters } from '../sender-params';
 
 /**
@@ -35,7 +41,7 @@ const SCREEN_AUDIO_MAX_BITRATE = OPUS_MAX_BITRATE;
  * снимок настроек приезжает после первого кадра, и число, снятое на старте,
  * осталось бы вчерашним до перезагрузки вкладки. Демонстрацию экрана эта
  * настройка не трогает: у трансляции свой профиль (`host.screenProfile()`), а в
- * mesh — свой потолок 720p, см. screen-profile.ts.
+ * групповом mesh — свой потолок 720p, см. screen-profile.ts.
  */
 function videoMaxBitrate(): number {
   return setting<number>('voice.videoBitrateKbps') * 1000;
@@ -63,13 +69,20 @@ interface Slots {
 /**
  * Поднять потолки в SDP: и видео (x-google-bitrate), и голос (Opus:
  * стерео/битрейт/FEC) — иначе звонок звучит глухо на дефолтном ~32 кбит/с моно.
- * Чистая функция: сам разбор SDP лежит в `lib/voice/sdp.ts`.
+ * Минимум одного видеослота должен подходить и камере, и экрану.
  */
-export function tuneSdp(sdp: string | undefined): string | undefined {
-  return boostAudioBitrate(boostVideoBitrate(sdp));
+export function tuneSdp(sdp: string | undefined, maxKbps?: number): string | undefined {
+  const minKbps = Math.min(
+    SDP_MIN_BITRATE_KBPS,
+    setting<number>('voice.videoBitrateKbps'),
+    setting<number>('voice.screenBitrateKbps'),
+  );
+  return boostAudioBitrate(boostVideoBitrate(sdp, maxKbps, minKbps));
 }
 
 export interface Senders {
+  /** Только для нового видеослота экрана при первых переговорах. */
+  prepareScreenOffer(peerId: string, pc: RTCPeerConnection, current: () => boolean): Promise<void>;
   /** Отдать собеседнику текущее видео (камеру ИЛИ экран) через общий слот. */
   sendVideoTo(peerId: string, pc: RTCPeerConnection): void;
   /** То же плюс отдельная дорожка со звуком экрана. */
@@ -89,6 +102,7 @@ export interface Senders {
 
 export function createSenders(host: TransportHost): Senders {
   const slots = new Map<string, Slots>();
+  const newScreens = new WeakSet<RTCRtpSender>();
 
   function slotsOf(peerId: string): Slots {
     let s = slots.get(peerId);
@@ -155,15 +169,50 @@ export function createSenders(host: TransportHost): Senders {
     if (!track) return;
     const slot = slotsOf(peerId);
     if (slot.videoSender) {
-      slot.videoSender.replaceTrack(track).catch(() => {});
-    } else {
-      slot.videoSender = pc.addTrack(track, host.localStream()!);
+      const sender = slot.videoSender;
+      newScreens.delete(sender);
+      // До завершения replaceTrack браузер всё ещё показывает настройки старой камеры.
+      void sender
+        .replaceTrack(track)
+        .then(() => {
+          if (slots.get(peerId) !== slot || sender.track !== track || host.videoTrack() !== track)
+            return;
+          return tuneVideoSender(sender, host.screenOn());
+        })
+        .catch(() => {});
+      return;
     }
+    slot.videoSender = pc.addTrack(track, host.localStream()!);
+    if (host.screenOn()) newScreens.add(slot.videoSender);
     void tuneVideoSender(slot.videoSender, host.screenOn());
   }
 
   return {
     sendVideoTo,
+
+    async prepareScreenOffer(peerId, pc, current) {
+      const sender = slots.get(peerId)?.videoSender;
+      const track = sender?.track;
+      if (!sender || !newScreens.delete(sender) || !track) return;
+      try {
+        const tx = pc.getTransceivers().find((t) => t.sender === sender && t.mid === null);
+        if (!tx?.setCodecPreferences || typeof RTCRtpSender === 'undefined') return;
+        const codecs = RTCRtpSender.getCapabilities?.('video')?.codecs ?? [];
+        const h264 = codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+        if (!h264.length) return;
+        const preferred = await preferH264(
+          host.screenProfile(),
+          track.getSettings(),
+          h264[0].mimeType,
+        );
+        if (!preferred || !current() || sender.track !== track || host.videoTrack() !== track) {
+          return;
+        }
+        tx.setCodecPreferences([...h264, ...codecs.filter((c) => !h264.includes(c))]);
+      } catch {
+        // Предпочтение необязательно: при отказе оставляем браузерный порядок.
+      }
+    },
 
     // Демонстрация = видео экрана (общий слот) + отдельная аудиодорожка со звуком экрана
     sendScreenTo(peerId, pc) {

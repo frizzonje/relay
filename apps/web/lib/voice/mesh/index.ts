@@ -1,6 +1,6 @@
 'use client';
 
-import type { IceServer } from '@relay/shared';
+import { isCallRoom, type IceServer } from '@relay/shared';
 import { getSocket } from '@/lib/socket';
 import { getIceServers } from '@/lib/config';
 import { tx } from '@/lib/i18n';
@@ -101,6 +101,8 @@ export function createMeshTransport(host: TransportHost): VoiceTransport {
   });
   const negotiation = createNegotiation({
     host,
+    inCall: () => room !== null && isCallRoom(room),
+    prepareScreenOffer: senders.prepareScreenOffer,
     peer: (peerId) => peers.get(peerId) ?? null,
     dropConnection,
     createPeer: (peerId, name) => createPeer(peerId, name, false), // мы — отвечающая сторона

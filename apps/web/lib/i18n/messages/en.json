@@ -1076,7 +1076,7 @@
   "settings.stream.fpsValue": "{fps} fps",
   "settings.stream.height": "Resolution",
   "settings.stream.intro": "What you go live with when you share your screen. Pick resolution and frame rate for each mode separately; changes apply right away, to a running stream too.",
-  "settings.stream.mesh": "In channels without a media server the stream goes to every listener separately, so it is capped at 720p and 4 Mbit/s there.",
+  "settings.stream.mesh": "In group channels without a media server, up to 720p and 4 Mbit/s per viewer.",
   "settings.stream.mode.fps": "Smooth",
   "settings.stream.mode.fps.hint": "Games and video: on a weak connection sharpness is dropped, not frames.",
   "settings.stream.mode.quality": "Picture",

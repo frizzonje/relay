@@ -218,3 +218,17 @@ it('проверяет кодек на реальном кадре с учёто
     bitrate: 13_000_000,
   });
 });
+it('один поток личного звонка ограничен владельцем, групповой — ещё и транспортом', () => {
+  const call = { ...withSetup('fps', 1440, 60), transport: 'call' as const };
+  expect(resolveProfile(call)).toEqual({ height: 1440, fps: 60, bitrate: 13_000_000 });
+  expect(resolveProfile({ ...call, maxHeight: 1080, maxBitrate: 6_000_000 })).toEqual({
+    height: 1080,
+    fps: 60,
+    bitrate: 6_000_000,
+  });
+  expect(resolveProfile({ ...call, transport: 'mesh' })).toEqual({
+    height: 720,
+    fps: 60,
+    bitrate: 4_000_000,
+  });
+});

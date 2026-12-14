@@ -9,14 +9,24 @@ export async function preferH264(
   settings: MediaTrackSettings,
   contentType: string,
 ) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const info = await navigator.mediaCapabilities?.encodingInfo({
+    // Переговоры не должны ждать движок, который так и не ответил.
+    const probe = navigator.mediaCapabilities?.encodingInfo({
       type: 'webrtc',
       video: { contentType, ...screenProbe(profile, settings) },
     });
+    const info = await Promise.race([
+      probe,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 400);
+      }),
+    ]);
     if (info) return info.supported && info.powerEfficient && info.smooth !== false;
   } catch {
     // Не каждый движок принимает конфигурацию webrtc.
+  } finally {
+    clearTimeout(timer);
   }
   return isWebKit();
 }
