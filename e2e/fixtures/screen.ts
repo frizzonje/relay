@@ -52,7 +52,13 @@ export function sentLayers(page: Page) {
       if (pc.connectionState !== 'connected') continue;
       const stats = await pc.getStats();
       stats.forEach((r) => {
-        if (r.type === 'outbound-rtp' && r.kind === 'video' && r.frameHeight) {
+        if (
+          r.type === 'outbound-rtp' &&
+          r.kind === 'video' &&
+          r.active !== false &&
+          r.framesEncoded > 0 &&
+          r.frameHeight
+        ) {
           heights[r.rid ?? '-'] = r.frameHeight;
           codecs.add(stats.get(r.codecId)?.mimeType ?? '');
         }
