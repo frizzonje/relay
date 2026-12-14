@@ -56,6 +56,8 @@ export interface Subscriber {
   unwatch(peerId: string): void;
   /** Подписаться на всё, что объявилось, пока транспорт ещё не стоял. */
   drainPending(): Promise<void>;
+  /** Сначала принять весь снимок без ожидания сети. Закрытие отменит и ожидающую подписку. */
+  queue(peerId: string, info: SfuProducerInfo): void;
   /** Перестать слушать дорожку. Сама дорожка у собеседника может и жить дальше. */
   dropConsumer(producerId: string): void;
   /** Собеседник появился: плитка, имя, надпись. Дорожки приедут следом. */
@@ -430,25 +432,37 @@ export function createSubscriber({
     await resumeConsumer(consumer, c.source, peerId);
   }
 
+  function wanted(peerId: string, info: SfuProducerInfo) {
+    const source = info.source;
+    if (source === 'screen' || source === 'screen-audio') {
+      const stream: Stream = streams.get(peerId) ?? { state: 'offered' };
+      streams.set(peerId, stream);
+      const previous = stream[source];
+      if (previous?.id !== info.id) {
+        if (previous) {
+          release(previous.id);
+          if (source === 'screen' && stream['screen-audio']) release(stream['screen-audio'].id);
+        }
+        stream[source] = info;
+        if (source === 'screen') stream.state = selected(stream) ? 'starting' : 'offered';
+      }
+      sayWatch(peerId, stream);
+      if (!selected(stream)) return false;
+      // Из снимка или new-producer звук может приехать между consume и resume
+      // экрана. Его запустит только подтверждённая подписка на видео.
+      if (source === 'screen-audio' && stream.state === 'starting') return false;
+    }
+    return true;
+  }
+
   return {
     async consume(peerId, info) {
-      const source = info.source;
-      if (source === 'screen' || source === 'screen-audio') {
-        const stream: Stream = streams.get(peerId) ?? { state: 'offered' };
-        streams.set(peerId, stream);
-        const previous = stream[source];
-        if (previous?.id !== info.id) {
-          if (previous) release(previous.id);
-          stream[source] = info;
-          if (source === 'screen') stream.state = selected(stream) ? 'starting' : 'offered';
-        }
-        sayWatch(peerId, stream);
-        if (!selected(stream)) return;
-        // Из снимка или new-producer звук может приехать между consume и resume
-        // экрана. Его запустит только подтверждённая подписка на видео.
-        if (source === 'screen-audio' && stream.screen && stream.state === 'starting') return;
-      }
-      await subscribe(peerId, info);
+      if (wanted(peerId, info)) await subscribe(peerId, info);
+    },
+
+    queue(peerId, info) {
+      if (wanted(peerId, info) && !consumers.has(info.id) && !consuming.has(info.id))
+        pending.set(info.id, { peerId, info });
     },
 
     async drainPending() {

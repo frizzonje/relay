@@ -204,6 +204,7 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     const session = sock;
     const stale = () => sock !== session;
     try {
+      queuePeers(payload.peers);
       device = createDevice();
       await device.load({ routerRtpCapabilities: payload.routerRtpCapabilities });
       if (stale()) return;
@@ -235,14 +236,6 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
       // Успевший прийти до `welcome` в его снимке комнаты не значится — снять
       // надпись с его плитки больше некому.
       for (const peerId of subscriber.peerIds()) subscriber.sayTileState(peerId);
-      for (const peer of payload.peers) {
-        if (stale()) return;
-        subscriber.addPeer(peer.peerId, peer.name);
-        for (const producer of peer.producers) await subscriber.consume(peer.peerId, producer);
-      }
-      if (stale()) return;
-      // То, что объявилось, пока мы строились. Обязательно после снимка
-      // комнаты: в нём тех же дорожек может уже и не быть.
       await subscriber.drainPending();
     } catch (err) {
       // Отказ разобранной сессии — не наш: сказать о нём значит уронить ту,
@@ -331,7 +324,11 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     ];
     for (const entry of subscriber.entries()) subscriber.dropConsumer(entry.producerId);
     publisher.closeAll();
-    for (const transport of [sendTransport, recvTransport]) {
+    const old = [sendTransport, recvTransport];
+    sendTransport = null;
+    recvTransport = null;
+    for (const { peerId, info } of wanted) subscriber.queue(peerId, info);
+    for (const transport of old) {
       if (!transport) continue;
       // Сервер о закрытии транспорта иначе не узнает: он висел бы до дисконнекта,
       // а остальные продолжали бы слушать наши мёртвые дорожки.
@@ -357,7 +354,6 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
       ladder.giveUp('lost');
       return;
     }
-    for (const { peerId, info } of wanted) await subscriber.consume(peerId, info);
     await subscriber.drainPending();
   }
 
@@ -381,9 +377,16 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     const res = await ask('snapshot', {});
     if (!res || stale()) return;
     res.demand?.forEach(publisher.setDemand);
-    for (const peer of res.peers) {
+    queuePeers(res.peers);
+    await subscriber.drainPending();
+  }
+
+  // Применяем список целиком до первого await. Тогда событие, пришедшее
+  // во время подписки на микрофон, может отменить ещё не начатую подписку.
+  function queuePeers(peers: WelcomePayload['peers']) {
+    for (const peer of peers) {
       if (subscriber.nameOf(peer.peerId) === undefined) subscriber.addPeer(peer.peerId, peer.name);
-      for (const producer of peer.producers) await subscriber.consume(peer.peerId, producer);
+      for (const producer of peer.producers) subscriber.queue(peer.peerId, producer);
     }
   }
 

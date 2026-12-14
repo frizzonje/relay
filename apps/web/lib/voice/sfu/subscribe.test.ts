@@ -327,6 +327,17 @@ describe('отказ трансляции', () => {
     expect(consumed().slice(-2)).toEqual(['a:screen', 'a:screen-audio']);
   });
 
+  it('звук после закрытия видео ждёт подтверждения нового показа', async () => {
+    const { subscriber, consumed } = await ready({});
+    await subscriber.watch('a');
+    subscriber.producerClosed('a:screen');
+    subscriber.producerClosed('a:screen-audio');
+    await subscriber.consume('a', { ...info('a', 'screen-audio'), id: 'a:screen-audio:2' });
+    expect(consumed()).toEqual(['a:mic', 'a:screen', 'a:screen-audio']);
+    await subscriber.consume('a', { ...info('a', 'screen'), id: 'a:screen:2' });
+    expect(consumed().slice(-2)).toEqual(['a:screen:2', 'a:screen-audio:2']);
+  });
+
   it('отказ звука не снимает видео', async () => {
     const { subscriber, watch, asked } = await ready({
       reject: (event, id) =>

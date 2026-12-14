@@ -443,6 +443,32 @@ describe('обрыв сигналинга посреди звонка', () => {
     );
   });
 
+  it('старый снимок не заменяет новый экран, пока ждали микрофон', async () => {
+    const s = await upAndRunning(makeCallHost());
+    const screen = { id: 'old', kind: 'video', source: 'screen' };
+    const mic = { id: 'mic', kind: 'audio', source: 'mic' };
+    const ids: string[] = [];
+    let release!: Reply;
+    answer = (event, payload, reply) => {
+      if (event === 'snapshot')
+        reply(null, { ok: true, peers: [{ peerId: 'b', name: 'Боря', producers: [mic, screen] }] });
+      else if (event === 'consume') {
+        const { producerId } = payload as { producerId: string };
+        ids.push(producerId);
+        if (producerId === 'mic') release = reply;
+        else reply(null, { ok: false, error: 'cannot-consume' });
+      } else serverSaysOk(event, payload, reply);
+    };
+    await blip(s);
+    s.handlers['producer-closed']({ producerId: 'old', peerId: 'b' });
+    s.handlers['new-producer']({ peerId: 'b', producer: { ...screen, id: 'new' } });
+    release(null, { ok: false, error: 'no-producer' });
+    await vi.advanceTimersByTimeAsync(0);
+    s.sfu.watch!('b');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ids).toEqual(['mic', 'new']);
+  });
+
   it('дорожку, на которую уже подписываемся, снимок второй раз не подписывает', async () => {
     const host = makeCallHost();
     const s = await upAndRunning(host);

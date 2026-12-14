@@ -565,10 +565,10 @@ async function startScreen() {
   around.stream()!.addTrack(screenTrack);
   if (screenAudioTrack) around.stream()!.addTrack(screenAudioTrack);
   screenOn = true;
-  around.publish('screen');
-
-  // местную плитку не зеркалим и показываем целиком (см. .tile.local.screen)
+  // Публикация может синхронно отклонить неподдерживаемый кодек.
   setTileScreen('local', true);
+  around.publish('screen');
+  if (!screenTrack) return;
 
   // Второй раз — когда пошли кадры: размер исходника движки узнают только
   // с первым кадром (WebKit до него сверяет `max` с заглушкой 640×480), а

@@ -16,7 +16,7 @@ vi.mock('@/lib/voice/desktop-screen-audio', () => ({
   startNativeScreenAudio: async () => null,
   stopNativeScreenAudio: async () => {},
 }));
-vi.mock('@/lib/voice/tiles', () => ({ setTileScreen: () => {} }));
+vi.mock('@/lib/voice/tiles', () => ({ setTileScreen: vi.fn() }));
 
 class FakeTrack {
   kind = 'video';
@@ -55,7 +55,7 @@ function grant(n: number) {
 
 let call: FakeStream | null;
 
-async function boot() {
+async function boot(publish: () => void = () => {}) {
   vi.resetModules();
   asked.length = 0;
   call = new FakeStream();
@@ -81,7 +81,7 @@ async function boot() {
   camera.initCamera({
     stream: () => call as unknown as MediaStream,
     maySend: () => true,
-    publish: () => {},
+    publish,
     unpublish: () => {},
     retune: () => {},
     transport: () => 'mesh',
@@ -170,4 +170,17 @@ it('отказ публикации снимает только текущий �
   expect(call?.tracks).toEqual([]);
   expect([track.readyState, audio.readyState]).toEqual(['ended', 'ended']);
   expect(camera.isScreenOn()).toBe(false);
+});
+
+it('синхронный отказ кодека не возвращает плитку в режим трансляции', async () => {
+  const camera = await boot(() =>
+    camera.screenFailed(asked[0].track as unknown as MediaStreamTrack),
+  );
+  const { setTileScreen } = await import('./tiles');
+  const pending = camera.toggleScreen();
+  const { track, resolve } = asked[0];
+  resolve({ getVideoTracks: () => [track], getAudioTracks: () => [], getTracks: () => [track] });
+  await pending;
+  expect(camera.isScreenOn()).toBe(false);
+  expect(setTileScreen).toHaveBeenLastCalledWith('local', false);
 });
