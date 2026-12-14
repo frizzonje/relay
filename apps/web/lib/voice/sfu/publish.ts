@@ -117,7 +117,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
   // попадает только после ответа сервера. Без этой записи обе проходили
   // проверку «уже течёт»: сервер оставлял вторую, а первая так и кодировалась
   // у нас сиротой — для экрана это двойная нагрузка на процессор и аплинк.
-  const inflight = new Map<SfuSource, Promise<boolean>>();
+  const inflight = new Map<SfuSource, { track: MediaStreamTrack; run: Promise<boolean> }>();
   // Публикация — запрос к медиасерверу, и пока он летит, роль успевают снять
   // (`closeProducer`: камеру выключили, показ остановили) или разобрать всё
   // (`closeAll`: пересборка, выход). Снятие видит только опубликованное, поэтому
@@ -154,21 +154,21 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
   }
 
   async function produce(source: SfuSource, track: MediaStreamTrack): Promise<boolean> {
-    const pending = inflight.get(source);
-    if (pending) {
-      // Дождаться той публикации и подменить в ней дорожку — как с живой.
-      await pending;
-      const live = producers.get(source);
-      if (live && live.track !== track) await live.replaceTrack({ track }).catch(() => {});
-      return !!live;
+    const ticket = ticketOf(source);
+    // При смене окна прежняя публикация сама закроется как устаревшая.
+    // Новая проходит те же проверки дорожки и транспорта, что и первая.
+    for (let pending = inflight.get(source); pending; pending = inflight.get(source)) {
+      if (pending.track === track) return pending.run;
+      await pending.run;
+      if (ticket.epoch !== epoch || ticket.life !== (lives.get(source) ?? 0)) return false;
     }
-    const run = produceNow(source, track, ticketOf(source));
-    inflight.set(source, run);
+    const run = produceNow(source, track, ticket);
+    inflight.set(source, { track, run });
     try {
       return await run;
     } finally {
       // Снятие роли уже могло освободить место следующей публикации.
-      if (inflight.get(source) === run) inflight.delete(source);
+      if (inflight.get(source)?.run === run) inflight.delete(source);
       demand.settled();
     }
   }

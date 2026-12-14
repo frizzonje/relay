@@ -98,43 +98,51 @@ export function createMetrics({
    * времени, и сторож видел байты, которых палочки в том же тике уже не
    * видели. Свести такие показания в одну картину нельзя в принципе.
    */
-  async function collect(table: Map<string, MetricsPeer>) {
-    const snaps = new Map<string, StatsSnapshot>();
-    const sends: (SendVideo | null)[] = [];
-    for (const [id, peer] of table) {
-      if (!peer.connected) continue;
-      try {
+  function collect(table: Map<string, MetricsPeer>) {
+    return Promise.all(
+      [...table].map(async ([id, peer]) => {
+        if (!peer.connected) return null;
         const track = host.screenOn() && receivesScreen(id) ? host.videoTrack() : null;
         const watching = watchingScreen(id);
-        const report = await peer.pc.getStats();
-        if (!inRoom() || peers().get(id)?.pc !== peer.pc) continue;
-        const snap = readStats(report);
-        snaps.set(id, snap);
-        let state = screens.get(id);
-        if (!state || state.pc !== peer.pc) {
-          state = connection(id, peer.pc);
-          screens.set(id, state);
-          sendMeter.reset();
+        try {
+          return { id, peer, track, watching, report: await peer.pc.getStats() };
+        } catch {
+          return null; // соединение могло закрыться
         }
-        state.telemetry.rx(id, watching && watchingScreen(id) ? report : null, null);
-        // Видео-sender в mesh общий у камеры и экрана: при идущей трансляции
-        // исходящее видео — это она. Тем, кто не смотрит, она не уходит, а их
-        // отчёт хранит застывшие цифры прошлого — его не считаем.
-        if (state.track !== track) {
-          state.track = track;
-          state.sampler.reset();
-          state.telemetry.tx(null);
-          sendMeter.reset();
-        }
-        if (host.screenOn()) {
-          const send = track && track === host.videoTrack() && receivesScreen(id);
-          const sample = send ? state.sampler.read(report) : null;
-          state.telemetry.tx(send ? report : null);
-          snap.uplink = sample?.limit ?? 'ok';
-          sends.push(sample);
-        }
-      } catch {
-        /* getStats может кинуть на закрывающемся pc — пропускаем пира */
+      }),
+    );
+  }
+
+  function summarize(samples: Awaited<ReturnType<typeof collect>>, live: Map<string, MetricsPeer>) {
+    const snaps = new Map<string, StatsSnapshot>();
+    const sends: (SendVideo | null)[] = [];
+    for (const sample of samples) {
+      if (!sample || live.get(sample.id)?.pc !== sample.peer.pc) continue;
+      const { id, peer, track, watching, report } = sample;
+      const snap = readStats(report);
+      snaps.set(id, snap);
+      let state = screens.get(id);
+      if (!state || state.pc !== peer.pc) {
+        state = connection(id, peer.pc);
+        screens.set(id, state);
+        sendMeter.reset();
+      }
+      state.telemetry.rx(id, watching && watchingScreen(id) ? report : null, null);
+      // Видео-sender в mesh общий у камеры и экрана: при идущей трансляции
+      // исходящее видео — это она. Тем, кто не смотрит, она не уходит, а их
+      // отчёт хранит застывшие цифры прошлого — его не считаем.
+      if (state.track !== track) {
+        state.track = track;
+        state.sampler.reset();
+        state.telemetry.tx(null);
+        sendMeter.reset();
+      }
+      if (host.screenOn()) {
+        const send = track && track === host.videoTrack() && receivesScreen(id);
+        const video = send ? state.sampler.read(report) : null;
+        state.telemetry.tx(send ? report : null);
+        snap.uplink = video?.limit ?? 'ok';
+        sends.push(video);
       }
     }
     return { snaps, sends };
@@ -223,19 +231,17 @@ export function createMetrics({
     async tick() {
       if (!inRoom()) return;
       const table = peers();
-      const { snaps, sends } = await collect(table);
-      // Пока ждали `getStats`, звонок могли покинуть — цифрам некуда ехать.
+      const samples = await collect(table);
       if (!inRoom()) return;
-      sendMeter.report(mergeSendVideo(sends), ![...table.keys()].some((id) => receivesScreen(id)));
-      updatePing(table, snaps);
+      // Пока ждали последнего собеседника, первого могли уже пересобрать.
+      // Сверяем все снимки с одной таблицей перед обновлением истории.
+      const live = peers();
+      const { snaps, sends } = summarize(samples, live);
+      sendMeter.report(mergeSendVideo(sends), ![...live.keys()].some((id) => receivesScreen(id)));
+      updatePing(live, snaps);
       // Палочки — до сторожа: сторож чинит связь, и после его ступени снимок
       // этого тика описывал бы соединение, которого уже нет.
-      updatePeerQuality(table, snaps);
-
-      // Собеседника за то же время могли пересобрать новым pc. Снимок старого
-      // новому соединению не годится: сторож тишины записал бы ему чужой
-      // счётчик байтов и «чинил» здоровую связь.
-      const live = peers();
+      updatePeerQuality(live, snaps);
       const probes = [...table]
         .filter(([id, peer]) => live.get(id)?.pc === peer.pc)
         .map(([id, peer]) => ({

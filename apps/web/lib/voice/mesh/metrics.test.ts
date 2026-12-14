@@ -47,6 +47,8 @@ describe('mesh metrics tick', () => {
       silence,
       host,
       release,
+      addViewer: (getStats: RTCPeerConnection['getStats']) =>
+        table.set('b', { name: 'Борис', pc: { getStats } as RTCPeerConnection, connected: true }),
       rebuild: () => (table = new Map([['a', { name: 'Аня', pc: pc(0), connected: true }]])),
       leave: () => {
         room = false;
@@ -73,5 +75,16 @@ describe('mesh metrics tick', () => {
     await tick;
     expect(host.setPing).not.toHaveBeenCalled();
     expect(silence.check).not.toHaveBeenCalled();
+  });
+
+  it('discards earlier samples when a connection changes during the last getStats', async () => {
+    const { metrics, host, release, addViewer, rebuild } = setup();
+    addViewer(async () => {
+      rebuild();
+      return new Map() as RTCStatsReport;
+    });
+    release();
+    await metrics.tick();
+    expect(host.setTileNet).not.toHaveBeenCalled();
   });
 });

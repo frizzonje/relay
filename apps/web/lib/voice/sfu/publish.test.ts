@@ -59,7 +59,7 @@ describe('трансляция и приоритеты', () => {
     codecs: { kind: string; mimeType: string }[] = [{ kind: 'video', mimeType: 'video/VP8' }],
   ) {
     const mic = { kind: 'audio', readyState: 'live' } as unknown as MediaStreamTrack;
-    const screen = {
+    let screen = {
       kind: 'video',
       readyState: 'live',
       getSettings: () => ({ height: 1440 }),
@@ -94,7 +94,12 @@ describe('трансляция и приоритеты', () => {
       device: () => ({ canProduce: () => true, rtpCapabilities: { codecs } }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
-    return { publisher, produce, release: () => release?.() };
+    return {
+      publisher,
+      produce,
+      release: () => release?.(),
+      changeWindow: () => (screen = { ...screen } as MediaStreamTrack),
+    };
   }
 
   it('экран уходит двумя слоями по профилю, голос — с высоким приоритетом', async () => {
@@ -128,6 +133,35 @@ describe('трансляция и приоритеты', () => {
 
     expect(produce.mock.calls.filter(([o]) => o.appData.source === 'screen')).toHaveLength(1);
     expect(publisher.count()).toBe(1);
+  });
+
+  it('смена окна до ответа сервера публикует последнюю дорожку ровно один раз', async () => {
+    const { publisher, produce, release, changeWindow } = setup();
+    const first = publisher.syncVideo();
+    await vi.waitFor(() => expect(produce).toHaveBeenCalledTimes(1));
+    changeWindow();
+    const skipped = publisher.syncVideo();
+    const last = changeWindow();
+    const current = publisher.syncVideo();
+    release();
+    await vi.waitFor(() => expect(produce).toHaveBeenCalledTimes(2));
+    expect(produce.mock.calls[1][0].track).toBe(last);
+    release();
+    await Promise.all([first, skipped, current]);
+    expect(publisher.count()).toBe(1);
+  });
+
+  it('отложенная смена окна не переходит на новый транспорт', async () => {
+    const { publisher, produce, release, changeWindow } = setup();
+    const first = publisher.syncVideo();
+    await vi.waitFor(() => expect(produce).toHaveBeenCalledTimes(1));
+    changeWindow();
+    const second = publisher.syncVideo();
+    publisher.closeAll();
+    release();
+    await Promise.all([first, second]);
+    expect(produce).toHaveBeenCalledTimes(1);
+    expect(publisher.count()).toBe(0);
   });
 });
 
