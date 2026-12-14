@@ -199,7 +199,7 @@ Socket.io на пути `/sfu/` (Caddy проксирует на `:3100`). Вс�
 | C→S | `connect-transport` | `{transportId, dtlsParameters}` | |
 | C→S | `restart-ice` | `{transportId}` → `{iceParameters}` | |
 | C→S | `close-transport` | `{transportId}` | |
-| C→S | `produce` | `{transportId, kind, rtpParameters, source}` → `{id}` | `source`: `mic`, `cam`, `screen`, `screen-audio`. Слушателю — `listen-only` |
+| C→S | `produce` | `{transportId, kind, rtpParameters, source}` → `{id, demand?}` | `source`: `mic`, `cam`, `screen`, `screen-audio`. Слушателю — `listen-only` |
 | C→S | `close-producer` | `{producerId}` | |
 | S→C | `new-producer` | `{peerId, producer: {id, kind, source}}` | кто-то начал слать |
 | S→C | `producer-closed` | `{peerId, producerId}` | |
@@ -207,7 +207,8 @@ Socket.io на пути `/sfu/` (Caddy проксирует на `:3100`). Вс�
 | C→S | `resume` | `{consumerId}` | снять с паузы, когда клиент готов |
 | C→S | `pause` | `{consumerId}` | поставить на паузу: плитку трансляции не видно (развёрнута другая) |
 | C→S | `close-consumer` | `{consumerId}` | закрыть подписку на сервере — «Перестать смотреть» |
-| C→S | `snapshot` | → `{peers: {peerId, name, producers}[]}` | кто что шлёт сейчас; сверка после восстановленной сессии |
+| S→C | `screen-demand` | `{producerId, needed, revision}` | только отправителю, отдельно для видео и звука экрана |
+| C→S | `snapshot` | → `{peers: {peerId, name, producers}[], demand?}` | кто что шлёт сейчас; сверка после восстановленной сессии |
 | C→S | `preferred-layers` | `{consumerId, spatialLayer, temporalLayer?}` | какой слой simulcast хочется |
 | S→C | `consumer-layers` | `{consumerId, spatialLayer, temporalLayer}` | какой слой реально едет |
 | S→C | `peer-joined` / `peer-left` | `{peerId, name}` / `{peerId}` | |
@@ -219,6 +220,13 @@ Socket.io на пути `/sfu/` (Caddy проксирует на `:3100`). Вс�
 ([`sfu/subscribe.ts`](../apps/web/lib/voice/sfu/subscribe.ts)). Трансляцию экрана
 клиент не берёт сам: на плитке кнопка «Смотреть», `consume` — по нажатию,
 `close-consumer` — по «Перестать смотреть».
+
+Для каждой дорожки экрана SFU сообщает, есть ли хотя бы одна открытая
+подписка без паузы. Начальное состояние приходит в `produce`, после восстановления
+сокета сверяется по массиву `snapshot.demand`. Побеждает старшая ревизия
+для конкретного producer. Через 1,5 с без спроса клиент выключает кодировки
+этой дорожки, при появлении зрителя сразу включает их. Превью, захват
+и микрофон сохраняются. С прежним сервером отправка остаётся непрерывной.
 
 ### Кодирование
 
@@ -236,8 +244,9 @@ Socket.io на пути `/sfu/` (Caddy проксирует на `:3100`). Вс�
   верхний, в плитке любого размера; на нижний его переводит сам медиасервер,
   когда канал зрителя верхний не тянет. Стартовая оценка канала у стримера —
   до 4 Мбит/с (`x-google-start-bitrate`, как в mesh), иначе верхний слой
-  включается только секунд через десять. H.264 там, где кодировщик
-  аппаратный, иначе VP8.
+  включается только секунд через десять. Предпочтение H.264 зависит от пробы реального кадра
+  через MediaCapabilities. Если пробы нет, WebKit предпочитает H.264.
+  При отказе публикации H.264 возможен один повтор с доступным VP8.
 - **WebKit** (Safari, десктоп-оболочка macOS) снимает экран не выше его
   размера в точках и не чаще 30 к/с — на ретине 2560×1600 это 1280×800 при
   любых ограничениях страницы ([`engine.ts`](../apps/web/lib/voice/engine.ts)).
@@ -246,7 +255,7 @@ Socket.io на пути `/sfu/` (Caddy проксирует на `:3100`). Вс�
 - **Телеметрия трансляции** — вехи `screen cap` (что снимает захват против
   заказанного и больше чего он не снимет вовсе — `caps`), `screen enc` (какие кодировки принял sender и отказ, если
   был), `screen tx` (каждый слой: кадр, кадры, битрейт, причина ограничения,
-  оценка канала) и `screen rx` (что доходит до зрителя и каким слоем) — в
+  оценка канала, реализация, признак энергоэффективности и мс на кадр) и `screen rx` (что доходит до зрителя и каким слоем) — в
   серверный лог через `voice-diag`, при смене картины и раз в 30 с
   ([`screen-telemetry.ts`](../apps/web/lib/voice/screen-telemetry.ts)).
 - Голос — те же потолки Opus, что в mesh.

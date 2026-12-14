@@ -60,6 +60,7 @@ function setup(entries: ConsumerEntry[]) {
     transports: () => [],
     uplink: async () => 'ok',
     screenSend: async () => null,
+    screenIdle: () => false,
     broken: () => false,
     isUp: () => true,
     gaveUp: () => false,
@@ -121,4 +122,13 @@ describe('сторож тишины SFU', () => {
     await run(30_000);
     expect(restartIce).toHaveBeenCalled();
   });
+});
+
+it('тишина у звука экрана без микрофона не перезапускает звонок', async () => {
+  const { restartIce, rebuild, run } = setup([
+    { ...audio('a', () => false), source: 'screen-audio' },
+  ]);
+  await run(60000);
+  expect(restartIce).not.toHaveBeenCalled();
+  expect(rebuild).not.toHaveBeenCalled();
 });

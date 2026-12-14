@@ -1,6 +1,7 @@
 'use client';
 
-import type { SfuSource } from '@relay/shared';
+import { createScreenDemand } from './demand';
+import type { SfuSource, SfuScreenDemand } from '@relay/shared';
 import type { Device, Producer, RtpCodecCapability, Transport } from 'mediasoup-client/types';
 import type { UplinkStatus } from '@/stores/voice';
 import { setting } from '@/stores/config';
@@ -77,6 +78,8 @@ export interface PublishDeps {
 }
 
 export interface Publisher {
+  setDemand(value: SfuScreenDemand): void;
+  screenIdle(): boolean;
   /** Отправить всё, что есть: микрофон, звук демонстрации, видео. */
   publishLocal(): Promise<boolean>;
   /** Привести видео-producer к тому, что сейчас в видео-слоте у дирижёра. */
@@ -128,6 +131,22 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
   // Что реально уходит с трансляции — по слоям, в серверный лог.
   const telemetry = createScreenTelemetry((event, detail) => host.diag(event, detail));
 
+  const demand = createScreenDemand(
+    () => inflight.has('screen') || inflight.has('screen-audio'),
+    (event, detail) => host.diag(event, detail),
+    (source, track) => {
+      if (
+        track.readyState === 'ended' ||
+        !host.screenOn() ||
+        producers.get(source)?.track !== track
+      )
+        return;
+      closeProducer(source);
+      // new-producer заново запустит выбранные подписки у зрителей.
+      if (source === 'screen') void syncVideo();
+      else if (host.screenAudioTrack() === track) void produce(source, track);
+    },
+  );
   const sampler = createSendSampler();
   function resetSample() {
     sampler.reset();
@@ -150,6 +169,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     } finally {
       // Снятие роли уже могло освободить место следующей публикации.
       if (inflight.get(source) === run) inflight.delete(source);
+      demand.settled();
     }
   }
 
@@ -272,6 +292,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
         return false;
       }
       producers.set(source, producer);
+      if (source === 'screen' || source === 'screen-audio') demand.attach(source, producer);
       // Какой кодек реально согласовали — виден в консоли обеих сторон и на
       // сервере. По нему сразу ясно, что ушло (video/VP8, video/H264…), а не
       // «producer вроде создан». Дёшево и снимает половину догадок при разборе.
@@ -306,6 +327,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     const producer = producers.get(source);
     if (!producer) return;
     producers.delete(source);
+    demand.drop(producer.id);
     producer.close();
     void ask('close-producer', { producerId: producer.id });
   }
@@ -385,6 +407,8 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       return micOk;
     },
 
+    setDemand: demand.setDemand,
+    screenIdle: demand.idle,
     syncVideo,
     retuneScreen,
     closeProducer,
@@ -401,6 +425,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
     closeAll() {
       epoch += 1;
+      demand.reset();
       resetSample();
       inflight.clear();
       producers.forEach((p) => p.close());

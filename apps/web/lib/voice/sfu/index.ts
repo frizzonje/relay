@@ -1,6 +1,12 @@
 'use client';
 
-import type { SfuAck, SfuConsumerLayers, SfuProducerInfo, SfuSource } from '@relay/shared';
+import type {
+  SfuAck,
+  SfuConsumerLayers,
+  SfuProducerInfo,
+  SfuScreenDemand,
+  SfuSource,
+} from '@relay/shared';
 import { Device } from 'mediasoup-client';
 import type { Transport } from 'mediasoup-client/types';
 import { io, type Socket } from 'socket.io-client';
@@ -97,6 +103,7 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     transports: () => [recvTransport, sendTransport],
     uplink: () => publisher.uplink(),
     screenSend: () => publisher.screenSend(),
+    screenIdle: publisher.screenIdle,
     broken: mediaBroken,
     isUp: ladder.isUp,
     gaveUp: ladder.gaveUp,
@@ -158,7 +165,12 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
           kind,
           rtpParameters,
           source: (appData as { source?: SfuSource }).source,
-        }).then((res) => (res ? done({ id: res.id }) : fail(new Error('produce failed'))));
+        }).then((res) => {
+          if (!res || sendTransport !== transport || transport.closed)
+            return fail(new Error('produce failed'));
+          if (res.demand) publisher.setDemand(res.demand);
+          done({ id: res.id });
+        });
       });
     }
 
@@ -362,11 +374,13 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
   async function resync() {
     if (rebuilding || !ladder.isUp() || ladder.gaveUp()) return;
     const session = sock;
-    const stale = () => sock !== session;
+    const transport = sendTransport;
+    const stale = () => sock !== session || transport !== sendTransport;
     await publisher.publishLocal();
     if (stale()) return;
     const res = await ask('snapshot', {});
     if (!res || stale()) return;
+    res.demand?.forEach(publisher.setDemand);
     for (const peer of res.peers) {
       if (subscriber.nameOf(peer.peerId) === undefined) subscriber.addPeer(peer.peerId, peer.name);
       for (const producer of peer.producers) await subscriber.consume(peer.peerId, producer);
@@ -497,6 +511,9 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
           void subscriber.consume(peerId, producer);
         },
       );
+      s.on('screen-demand', (value: SfuScreenDemand) => {
+        if (sock === s) publisher.setDemand(value);
+      });
       s.on('producer-closed', ({ producerId }: { producerId: string }) => {
         subscriber.producerClosed(producerId);
       });

@@ -598,6 +598,28 @@ C→S join {room, name?, clientId?, transport: 'p2p'|'sfu'}
 `voice.videoEnabled` / `voice.screenShareEnabled` → камера/экран вырезаются из
 `media-update` с отказом.
 
+### 9.3 Спрос на трансляцию в SFU
+
+На отдельном сокете `/sfu/` сервер сообщает владельцу, нужна ли дорожка экрана.
+Для `screen` и `screen-audio` спрос считается независимо. Поле `needed` истинно,
+пока у кого-то в комнате есть открытая подписка на эту дорожку без паузы.
+Подписка сохраняется на время восстановления сокета. Камера и микрофон
+в этот обмен не входят.
+
+```
+SfuScreenDemand = {producerId: string, needed: boolean, revision: number}
+C→S produce  → ack {ok: true, id, demand?: SfuScreenDemand}
+C→S snapshot → ack {ok: true, peers, demand?: SfuScreenDemand[]}
+S→C screen-demand SfuScreenDemand
+```
+
+Для нового `producerId` сервер возвращает `needed: false`, `revision: 0`.
+При каждом изменении `needed` сервер увеличивает ревизию и отправляет `screen-demand`.
+После восстановления клиент сверяет собственные дорожки по `snapshot.demand`.
+Для одного `producerId` действует наибольшая полученная ревизия, даже если
+событие опередило ответ. Без поддержки `demand` клиент продолжает отправку.
+Типы определены в [контракте SFU](../packages/shared/src/sfu.ts).
+
 ## 10. Гости по приглашению
 
 Ссылка в один голосовой канал без пароля инсталляции и без личности

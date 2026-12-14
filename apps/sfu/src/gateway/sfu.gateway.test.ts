@@ -642,18 +642,141 @@ describe('переподключение', () => {
   });
 });
 
-/** Участник с транспортом и одной своей дорожкой. */
-async function publishing(room: string, peerId: string, source = 'mic') {
-  const { s, transportId } = await withTransport(room, peerId);
-  const ack = await gw.handleProduce(sock(s), {
-    transportId,
+type Participant = Awaited<ReturnType<typeof withTransport>>;
+
+async function publish(owner: Participant, source: string) {
+  const ack = await gw.handleProduce(sock(owner.s), {
+    transportId: owner.transportId,
     kind: source === 'mic' || source === 'screen-audio' ? 'audio' : 'video',
     rtpParameters: {},
     source,
   });
-  if (!ack.ok) throw new Error('produce не прошёл');
-  return { s, transportId, producerId: ack.id };
+  if (!ack.ok) throw new Error(ack.error);
+  return ack;
 }
+
+/** Участник с транспортом и одной своей дорожкой. */
+async function publishing(room: string, peerId: string, source = 'mic') {
+  const owner = await withTransport(room, peerId);
+  const { id, demand } = await publish(owner, source);
+  return { ...owner, producerId: id, demand };
+}
+
+describe('спрос на дорожки трансляции', () => {
+  async function subscribe(viewer: Participant, producerId: string) {
+    const ack = await gw.handleConsume(sock(viewer.s), {
+      transportId: viewer.transportId,
+      producerId,
+      rtpCapabilities: { codecs: [] },
+    });
+    if (!ack.ok) throw new Error(ack.error);
+    return { consumerId: ack.consumer.id };
+  }
+
+  it('только отправитель узнаёт о первом и последнем зрителе', async () => {
+    const { s: owner, producerId, demand } = await publishing('эфир', 'a', 'screen');
+    expect(demand).toEqual({ producerId, needed: false, revision: 0 });
+    const b = await withTransport('эфир', 'b');
+    const c = await withTransport('эфир', 'c');
+    const first = await subscribe(b, producerId);
+    const second = await subscribe(c, producerId);
+    expect(owner.got('screen-demand')).toBe(false);
+
+    await gw.handleResume(sock(b.s), first);
+    expect(owner.last('screen-demand')).toEqual({ producerId, needed: true, revision: 1 });
+    expect(gw.handleSnapshot(sock(c.s))).not.toHaveProperty('demand');
+    await gw.handleResume(sock(b.s), first);
+    await gw.handleResume(sock(c.s), second);
+    gw.handleCloseConsumer(sock(b.s), first);
+    expect(owner.all('screen-demand')).toHaveLength(1);
+    c.s.drop('client namespace disconnect');
+    expect(owner.all('screen-demand')).toEqual([
+      { producerId, needed: true, revision: 1 },
+      { producerId, needed: false, revision: 2 },
+    ]);
+    expect(b.s.got('screen-demand')).toBe(false);
+    expect(c.s.got('screen-demand')).toBe(false);
+  });
+
+  it('пауза видео не останавливает звук экрана, голос и камера не зависят от спроса', async () => {
+    const owner = await publishing('эфир', 'a', 'screen');
+    const { s, producerId } = owner;
+    const viewer = await withTransport('эфир', 'b');
+    const video = await subscribe(viewer, producerId);
+    await gw.handleResume(sock(viewer.s), video);
+    for (const source of ['mic', 'cam']) {
+      const ack = await publish(owner, source);
+      expect(ack.demand).toBeUndefined();
+      await gw.handleResume(sock(viewer.s), await subscribe(viewer, ack.id));
+    }
+    const { id: audioId, demand } = await publish(owner, 'screen-audio');
+    expect(demand).toEqual({ producerId: audioId, needed: false, revision: 0 });
+    await gw.handleResume(sock(viewer.s), await subscribe(viewer, audioId));
+    await gw.handlePause(sock(viewer.s), video);
+    expect(s.all('screen-demand')).toEqual([
+      { producerId, needed: true, revision: 1 },
+      { producerId: audioId, needed: true, revision: 1 },
+      { producerId, needed: false, revision: 2 },
+    ]);
+    expect(gw.handleSnapshot(sock(s))).toMatchObject({
+      demand: [
+        { producerId, needed: false, revision: 2 },
+        { producerId: audioId, needed: true, revision: 1 },
+      ],
+    });
+    gw.handleCloseTransport(sock(viewer.s), { transportId: viewer.transportId });
+    expect(s.last('screen-demand')).toEqual({ producerId: audioId, needed: false, revision: 2 });
+  });
+
+  it('после обрыва отправитель сверяет спрос и получает изменения на новый сокет', async () => {
+    const { s, producerId } = await publishing('эфир', 'a', 'screen');
+    const viewer = await withTransport('эфир', 'b');
+    const video = await subscribe(viewer, producerId);
+    await gw.handleResume(sock(viewer.s), video);
+    s.drop('transport close');
+    gw.handleCloseConsumer(sock(viewer.s), video);
+    const back = io.connect({ id: s.id, recovered: true });
+    await gw.handleConnection(sock(back));
+    expect(gw.handleSnapshot(sock(back))).toMatchObject({
+      demand: [{ producerId, needed: false, revision: 2 }],
+    });
+    await gw.handleResume(sock(viewer.s), await subscribe(viewer, producerId));
+    expect(back.last('screen-demand')).toEqual({ producerId, needed: true, revision: 3 });
+  });
+
+  it('пока зритель может вернуться, подписка жива, после истечения окна спрос пропадает', async () => {
+    vi.useFakeTimers();
+    try {
+      const { s, producerId } = await publishing('эфир', 'a', 'screen');
+      const viewer = await withTransport('эфир', 'b');
+      await gw.handleResume(sock(viewer.s), await subscribe(viewer, producerId));
+      viewer.s.drop('ping timeout');
+      vi.advanceTimersByTime(SfuGateway.RESUME_GRACE_MS - 1);
+      expect(s.last('screen-demand')).toEqual({ producerId, needed: true, revision: 1 });
+      vi.advanceTimersByTime(1);
+      expect(s.last('screen-demand')).toEqual({ producerId, needed: false, revision: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('замена подписки снимает спрос до resume, замена дорожки начинает новую нумерацию', async () => {
+    const owner = await publishing('эфир', 'a', 'screen');
+    const { s, producerId } = owner;
+    const viewer = await withTransport('эфир', 'b');
+    await gw.handleResume(sock(viewer.s), await subscribe(viewer, producerId));
+    const replacement = await subscribe(viewer, producerId);
+    expect(s.last('screen-demand')).toEqual({ producerId, needed: false, revision: 2 });
+    await gw.handleResume(sock(viewer.s), replacement);
+    expect(s.last('screen-demand')).toEqual({ producerId, needed: true, revision: 3 });
+    const fresh = await publish(owner, 'screen');
+    expect(fresh.demand).toEqual({ producerId: fresh.id, needed: false, revision: 0 });
+    s.clear();
+    gw.handleCloseConsumer(sock(viewer.s), replacement);
+    expect(s.got('screen-demand')).toBe(false);
+    expect(gw.handleSnapshot(sock(s))).toMatchObject({ demand: [fresh.demand] });
+  });
+});
 
 /**
  * Моргание сети. Сокет сигналинга рвётся от любой смены пути (wifi, NAT, сон
@@ -969,6 +1092,23 @@ describe('дорожка в пути', () => {
 
     expect(await pending).toEqual({ ok: false, error: 'no-transport' });
     expect(transport.consumed[0]?.closed).toBe(true);
+  });
+
+  it('снятая во время consume дорожка не оставляет зрителю мёртвую подписку', async () => {
+    const { s, producerId } = await publishing('эфир', 'a', 'screen');
+    const viewer = await withTransport('эфир', 'b');
+    const transport = workers.routers[0].transports.find((t) => t.id === viewer.transportId)!;
+    const g = gate();
+    transport.hold = g.hold;
+    const pending = gw.handleConsume(sock(viewer.s), {
+      transportId: viewer.transportId,
+      producerId,
+      rtpCapabilities: { codecs: [] },
+    });
+    gw.handleCloseProducer(sock(s), { producerId });
+    g.open();
+    expect(await pending).toEqual({ ok: false, error: 'no-producer' });
+    expect(transport.consumed[0].closed).toBe(true);
   });
 });
 

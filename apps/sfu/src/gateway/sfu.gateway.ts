@@ -17,6 +17,7 @@ import {
   type SfuMedia,
   type SfuRequest,
   type SfuRequests,
+  type SfuScreenDemand,
   type SfuSource,
   type Untrusted,
 } from '@relay/shared';
@@ -88,6 +89,7 @@ const RECOVERABLE = new Set(['transport error', 'transport close', 'forced close
 export class SfuGateway implements OnGatewayConnection {
   private readonly logger = new Logger(SfuGateway.name);
   private readonly peers = new Map<string, Peer>();
+  private readonly demand = new WeakMap<types.Producer, SfuScreenDemand>();
 
   /**
    * Сессии, чей сокет оборвался и ещё может вернуться, — по id сокета. Окно
@@ -366,10 +368,15 @@ export class SfuGateway implements OnGatewayConnection {
       }
       peer.producers.set(producer.id, producer);
       producer.on('transportclose', () => peer.producers.delete(producer.id));
+      const demand =
+        source === 'screen' || source === 'screen-audio'
+          ? { producerId: producer.id, needed: false, revision: 0 }
+          : undefined;
+      if (demand) this.demand.set(producer, demand);
       client
         .to(roomKey(peer.room))
         .emit('new-producer', { peerId: peer.id, producer: producerInfo(producer) });
-      return { ok: true, id: producer.id };
+      return { ok: true, id: producer.id, ...(demand && { demand }) };
     } catch (err) {
       this.logger.warn(`produce failed for ${peer.id}: ${String(err)}`);
       return fail('produce-failed');
@@ -409,7 +416,26 @@ export class SfuGateway implements OnGatewayConnection {
   handleSnapshot(@ConnectedSocket() client: Socket): Reply<'snapshot'> {
     const peer = this.peers.get(client.id);
     if (!peer) return fail('no-peer');
-    return { ok: true, peers: this.rooms.producersFor(peer) };
+    const demand = [...peer.producers.values()].flatMap((p) => this.demand.get(p) ?? []);
+    return { ok: true, peers: this.rooms.producersFor(peer), ...(demand.length > 0 && { demand }) };
+  }
+
+  /** Считаем по живым подпискам комнаты: при замене сессии старого зрителя уже нет в peers. */
+  private updateDemand(owner: Peer, producer: types.Producer): void {
+    const previous = this.demand.get(producer);
+    if (!previous || owner.producers.get(producer.id) !== producer) return;
+    const needed = this.rooms.peers(owner.room).some((peer) => {
+      for (const consumer of peer.consumers.values()) {
+        if (consumer.producerId === producer.id && !consumer.closed && !consumer.paused) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (needed === previous.needed) return;
+    const demand = { producerId: producer.id, needed, revision: previous.revision + 1 };
+    this.demand.set(producer, demand);
+    this.server.to(owner.socketId).emit('screen-demand', demand);
   }
 
   @SubscribeMessage('consume')
@@ -460,17 +486,26 @@ export class SfuGateway implements OnGatewayConnection {
         consumer.close();
         return fail('no-transport');
       }
+      // Пока ждали воркер, владелец мог заменить дорожку, а её producerclose уже прошёл.
+      if (owner.producers.get(producerId) !== producer || consumer.closed) {
+        consumer.close();
+        return fail('no-producer');
+      }
       // На дорожку — одна подписка: клиент держит их по producerId, и вторая
       // значит, что ответ на первую не дошёл. Без замены чужой клиент заводил
       // бы их в цикле — каждая стоит памяти и пакетов однопоточного воркера.
       for (const old of [...peer.consumers.values()]) {
-        if (old.producerId === producerId) {
-          old.close();
-          peer.consumers.delete(old.id);
-        }
+        if (old.producerId === producerId) old.close();
       }
       peer.consumers.set(consumer.id, consumer);
-      consumer.on('transportclose', () => peer.consumers.delete(consumer.id));
+      // observer видит и явный close(), и закрытие вслед за транспортом или producer.
+      consumer.observer.on('close', () => peer.consumers.delete(consumer.id));
+      if (this.demand.has(producer)) {
+        const update = () => this.updateDemand(owner, producer);
+        consumer.observer.on('resume', update);
+        consumer.observer.on('pause', update);
+        consumer.observer.on('close', update);
+      }
       // Какой слой simulcast реально доехал. Клиент просит слой сам
       // (`preferred-layers`), но получает то, что решил сервер по битрейту —
       // в тултипе качества честнее показывать факт, а не заявку.
@@ -485,7 +520,6 @@ export class SfuGateway implements OnGatewayConnection {
         });
       });
       consumer.on('producerclose', () => {
-        peer.consumers.delete(consumer.id);
         this.server.to(client.id).emit('producer-closed', { peerId: owner.id, producerId });
       });
       const source = producerInfo(producer).source;
@@ -576,7 +610,6 @@ export class SfuGateway implements OnGatewayConnection {
     const consumer = peer.consumers.get(id);
     if (!consumer) return fail('no-consumer');
     consumer.close();
-    peer.consumers.delete(id);
     return { ok: true };
   }
 

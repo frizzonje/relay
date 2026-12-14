@@ -9,7 +9,21 @@
  * смена разрешения в настройках не делала ровно ничего. Поэтому отказ с ним
  * повторяем без него — что беречь при нехватке, менее важно, чем сам кадр.
  */
-export async function setSenderParameters(
+// getParameters выдаёт transactionId. Следующее чтение — только после записи.
+const writes = new WeakMap<RTCRtpSender, Promise<string | null>>();
+export function setSenderParameters(
+  sender: RTCRtpSender,
+  edit: (params: RTCRtpSendParameters) => void,
+  degradation?: RTCDegradationPreference,
+) {
+  const write = () => applyParameters(sender, edit, degradation);
+  const previous = writes.get(sender);
+  const pending = previous ? previous.then(write, write) : write();
+  writes.set(sender, pending);
+  return pending;
+}
+
+async function applyParameters(
   sender: RTCRtpSender,
   edit: (params: RTCRtpSendParameters) => void,
   degradation?: RTCDegradationPreference,

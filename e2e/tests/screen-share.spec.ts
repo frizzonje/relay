@@ -52,7 +52,10 @@ function fakeScreenAndSpy() {
     }
   } as typeof RTCPeerConnection;
 
+  const spy = window as unknown as { __captures: number };
+  spy.__captures = 0;
   navigator.mediaDevices.getDisplayMedia = async () => {
+    spy.__captures++;
     const canvas = document.createElement('canvas');
     canvas.width = 2560;
     canvas.height = 1440;
@@ -135,6 +138,37 @@ async function flow(page: Page, ms: number) {
   return (await bytesIn(page)) - before;
 }
 
+async function expectIdle(page: Page) {
+  await expect(page.getByText('Nobody watching', { exact: true })).toBeVisible({ timeout: 20000 });
+  const counters = () =>
+    page.evaluate(async () => {
+      const pcs = (window as unknown as { __pcs: RTCPeerConnection[] }).__pcs;
+      let mic = 0;
+      const layers: Record<string, { frames: number; bytes: number }> = {};
+      for (const pc of pcs) {
+        if (pc.connectionState !== 'connected') continue;
+        const stats = await pc.getStats();
+        stats.forEach((r) => {
+          if (r.type !== 'outbound-rtp') return;
+          // Синтетический экран в этом сценарии без звука, аудио только у микрофона.
+          if (r.kind === 'audio') mic += r.bytesSent;
+          if (r.kind === 'video')
+            layers[r.rid ?? r.ssrc] = { frames: r.framesEncoded, bytes: r.bytesSent };
+        });
+      }
+      return { mic, layers };
+    });
+  const before = await counters();
+  expect(Object.keys(before.layers)).toHaveLength(2);
+  for (const layer of Object.values(before.layers))
+    expect(layer).toEqual({ frames: expect.any(Number), bytes: expect.any(Number) });
+  await page.waitForTimeout(3000);
+  const after = await counters();
+  expect(after.layers).toEqual(before.layers);
+  expect(after.mic).toBeGreaterThan(before.mic);
+  console.log('idle 3s', after.layers, 'mic delta', after.mic - before.mic);
+}
+
 test('трансляция: два слоя, поток только по «Смотреть», зрителю — полный кадр', async ({
   browser,
 }) => {
@@ -165,6 +199,16 @@ test('трансляция: два слоя, поток только по «См
 
   await anya.getByRole('button', { name: 'Share the screen' }).click();
 
+  // Зритель: предложение посмотреть, а потока нет.
+  const watch = boris.getByRole('button', { name: 'Watch', exact: true });
+  await expect(watch).toBeVisible({ timeout: 20_000 });
+  await boris.waitForTimeout(3_000);
+  expect((await received(boris)).frames).toBe(0);
+
+  // «Смотреть» — сразу полный кадр, прямо в плитке. Медиасервер начинает с
+  // осторожной оценки канала и может первые секунды отдать запасной слой.
+  await expectIdle(anya);
+  await watch.click();
   // Стример: два слоя, нижний ~720p, верхний крупнее, плашка с фактом.
   await expect
     .poll(async () => Object.keys((await sentLayers(anya)).heights).length, { timeout: 30_000 })
@@ -182,15 +226,6 @@ test('трансляция: два слоя, поток только по «См
   expect(low).toBeLessThanOrEqual(720);
   expect(high).toBeGreaterThan(low);
 
-  // Зритель: предложение посмотреть, а потока нет.
-  const watch = boris.getByRole('button', { name: 'Watch', exact: true });
-  await expect(watch).toBeVisible({ timeout: 20_000 });
-  await boris.waitForTimeout(3_000);
-  expect((await received(boris)).frames).toBe(0);
-
-  // «Смотреть» — сразу полный кадр, прямо в плитке. Медиасервер начинает с
-  // осторожной оценки канала и может первые секунды отдать запасной слой.
-  await watch.click();
   await expect.poll(async () => (await received(boris)).height, { timeout: 30_000 }).toBe(high);
 
   // Развернул на сцену и свернул обратно — кадр тот же. Ждём, а не смотрим
@@ -217,6 +252,35 @@ test('трансляция: два слоя, поток только по «См
   console.log('байт за 3 с: смотрит', watchingFlow, '— перестал', idleFlow);
   expect((await received(boris)).frames).toBeLessThanOrEqual(stopped);
   expect(idleFlow).toBeLessThan(watchingFlow / 4);
+  await expectIdle(anya);
+  await watch.click();
+  await expect
+    .poll(async () => (await received(boris)).frames, { timeout: 30000 })
+    .toBeGreaterThan(stopped);
+  expect(await anya.evaluate(() => (window as unknown as { __captures: number }).__captures)).toBe(
+    1,
+  );
+
+  const third = unique('Вера');
+  const vera = await person(browser, third, {
+    permissions: ['microphone'],
+    initScript: fakeScreenAndSpy,
+  });
+  await openServer(vera, home);
+  await joinVoice(vera, room, third);
+  await connected(vera);
+  await vera.getByRole('button', { name: 'Watch', exact: true }).click();
+  await expect
+    .poll(async () => (await received(vera)).frames, { timeout: 30000 })
+    .toBeGreaterThan(0);
+  await tile(boris, her).hover();
+  await boris.getByRole('button', { name: 'Stop watching' }).click();
+  await expect(watch).toBeVisible();
+  await vera.waitForTimeout(3000);
+  const whileAlone = await received(vera);
+  await expect
+    .poll(async () => (await received(vera)).frames, { timeout: 20000 })
+    .toBeGreaterThan(whileAlone.frames);
 });
 
 /**

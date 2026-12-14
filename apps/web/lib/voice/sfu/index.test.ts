@@ -72,6 +72,7 @@ let devices = 0;
 const failOnce = new Set<string>();
 const produced: string[] = [];
 
+const setScreenParameters = vi.fn();
 function fakeTransport(id: string) {
   return {
     id,
@@ -83,6 +84,11 @@ function fakeTransport(id: string) {
       produced.push(appData.source);
       return {
         id: `prod-${appData.source}`,
+        track,
+        rtpSender:
+          appData.source === 'screen'
+            ? { getParameters: () => ({ encodings: [{}] }), setParameters: setScreenParameters }
+            : undefined,
         kind: track.kind,
         closed: false,
         rtpParameters: { codecs: [{ mimeType: 'x' }] },
@@ -469,4 +475,33 @@ describe('обрыв сигналинга посреди звонка', () => {
     expect(s.asked.filter((e) => e === 'consume')).toHaveLength(1);
     expect(host.attachRemoteAudio).toHaveBeenCalledTimes(1);
   });
+});
+
+it('восстановление сверяет спрос на экран, устаревшее событие не будит sender', async () => {
+  const track = { kind: 'video', readyState: 'live', getSettings: () => ({ height: 1440 }) };
+  const host = Object.assign(makeCallHost(), {
+    videoTrack: () => track,
+    screenOn: () => true,
+    screenProfile: () => ({ height: 1440, fps: 30, bitrate: 8e6 }),
+    screenDegradation: () => 'maintain-resolution',
+  });
+  const s = await upAndRunning(host);
+  const producerId = 'prod-screen';
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(setScreenParameters).not.toHaveBeenCalledWith(
+    expect.objectContaining({ encodings: [expect.objectContaining({ active: false })] }),
+  );
+  answer = (event, payload, reply) =>
+    event === 'snapshot'
+      ? reply(null, { ok: true, peers: [], demand: [{ producerId, revision: 2, needed: false }] })
+      : serverSaysOk(event, payload, reply);
+  s.recovered = true;
+  s.handlers.connect();
+  await vi.advanceTimersByTimeAsync(1500);
+  s.handlers['screen-demand']({ producerId, revision: 1, needed: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(setScreenParameters.mock.lastCall?.[0].encodings[0].active).toBe(false);
+  s.handlers['screen-demand']({ producerId, revision: 3, needed: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(setScreenParameters.mock.lastCall?.[0].encodings[0].active).toBe(true);
 });

@@ -40,6 +40,7 @@ export interface MetricsDeps {
   uplink(): Promise<UplinkStatus>;
   /** Что уходит с трансляции экрана — тоже у публикации. */
   screenSend(): Promise<SendVideo | null>;
+  screenIdle(): boolean;
   /** Развалилась ли связь с сервером. */
   broken(): boolean;
   /** Встали ли мы хоть раз и не сдались ли уже. */
@@ -75,6 +76,7 @@ export function createMetrics({
   transports,
   uplink,
   screenSend,
+  screenIdle,
   broken,
   isUp,
   gaveUp,
@@ -266,7 +268,8 @@ export function createMetrics({
     let flowing = 0;
 
     for (const entry of subscriber.entries()) {
-      if (entry.consumer.kind !== 'audio' || entry.consumer.closed) continue;
+      // Звук демонстрации живёт отдельно. Его пауза не должна ронять звонок.
+      if (entry.source !== 'mic' || entry.consumer.closed) continue;
       const snap = snaps.get(entry.producerId);
       if (!snap) continue; // дорожка закрылась под руками сборщика
       const bytes = snap.audioBytesRecv;
@@ -337,7 +340,7 @@ export function createMetrics({
       updatePeerQuality(rtt, snaps);
       const send = await screenSend();
       host.setUplink(send?.limit ?? (await uplink()));
-      sendMeter.report(send);
+      sendMeter.report(send, screenIdle());
       await monitorAudioFlow(snaps);
     },
 

@@ -14,6 +14,7 @@ function fakeSender(reject: (params: RTCRtpSendParameters) => Error | null) {
     setParameters: vi.fn(async (params: RTCRtpSendParameters) => {
       const err = reject(params);
       if (err) throw err;
+      await Promise.resolve();
       stored = params;
     }),
   };
@@ -70,4 +71,21 @@ describe('describeSender', () => {
     } as unknown as RTCRtpSender;
     expect(describeSender(broken, null)).toBe('parameters unavailable');
   });
+});
+
+it('смена режима и пауза читают параметры одного sender строго по очереди', async () => {
+  const sender = fakeSender(() => null);
+  const edits: string[] = [];
+  await Promise.all([
+    setSenderParameters(sender, (p) => {
+      p.encodings[0].active = false;
+      edits.push('pause');
+    }),
+    setSenderParameters(sender, (p) => {
+      edits.push(String(p.encodings[0].active));
+      p.encodings[0].maxBitrate = 8e6;
+    }),
+  ]);
+  expect(edits).toEqual(['pause', 'false']);
+  expect(sender.getParameters().encodings[0]).toMatchObject({ active: false, maxBitrate: 8e6 });
 });
