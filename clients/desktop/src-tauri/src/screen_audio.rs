@@ -14,11 +14,11 @@
 // собеседников) остаётся в захвате → эхо. Поэтому исключаем дерево именно
 // БРАУЗЕР-процесса WebView2 (см. find_webview_exclusion_pid), а не хоста.
 //
-// PCM (i16 моно, 48 кГц) уезжает в web-UI событиями Tauri:
-//   • `screen-audio-format` — один раз ({ sampleRate });
-//   • `screen-audio-frame`  — кадры ~20 мс, base64 от i16 LE.
+// PCM (48 кГц) уезжает в web-UI событиями Tauri:
+//   • `screen-audio-format` — один раз ({ sampleRate, channels });
+//   • `screen-audio-frame`  — 20 мс, base64 от i16 LE (моно или пары L/R).
 // Обратно web шлёт `screen-audio-start` / `screen-audio-stop` (см. main.rs).
-// Web-приёмник — apps/web/lib/desktop-screen-audio.ts.
+// Web-приёмник — apps/web/lib/voice/desktop-screen-audio.ts.
 //
 // Диагностика пишется в `%TEMP%\relay-screen-audio.log` (пере­создаётся при
 // старте захвата): дерево процессов WebView2, результат активации и пик уровня
@@ -28,8 +28,48 @@
 // Rust-тулчейна). Собирать/чинить на Windows-машине. Версионно-хрупкие места
 // (windows-rs 0.58) помечены `// NOTE(win):`.
 
+/// Старый web-UI шлёт start без payload и всегда ждёт моно.
+pub fn requested_channels(payload: &str) -> u16 {
+    match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(request) if request.get("channels").and_then(|v| v.as_u64()) == Some(2) => 2,
+        _ => 1,
+    }
+}
+
+// Преобразование PCM не зависит от WASAPI, поэтому тестируется на всех ОС.
+#[cfg(any(target_os = "windows", test))]
+mod pcm {
+    pub const SAMPLE_RATE: u32 = 48_000;
+    pub const SRC_CHANNELS: usize = 2;
+
+    pub fn packet_samples(channels: u16) -> usize {
+        (SAMPLE_RATE as usize / 50) * usize::from(channels)
+    }
+
+    fn to_i16(sample: f32) -> i16 {
+        (sample.clamp(-1.0, 1.0) * 32767.0) as i16
+    }
+
+    pub fn append(out: &mut Vec<i16>, channels: u16, frames: usize, samples: Option<&[f32]>) {
+        let Some(samples) = samples else {
+            out.resize(out.len() + frames * usize::from(channels), 0);
+            return;
+        };
+        if channels == 2 {
+            out.extend(samples.iter().copied().map(to_i16));
+        } else {
+            out.extend(
+                samples
+                    .chunks_exact(SRC_CHANNELS)
+                    .map(|lr| to_i16((lr[0] + lr[1]) * 0.5)),
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
+    use super::pcm::{self, SAMPLE_RATE, SRC_CHANNELS};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -56,13 +96,6 @@ mod imp {
     };
     use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
-    // Частота и формат захвата. Process-loopback-клиент инициализируется ЗАДАННЫМ
-    // форматом (GetMixFormat для него не годится) — берём 48 кГц stereo f32 и сами
-    // сводим в моно i16. 48 кГц совпадёт с частотой AudioContext на приёме.
-    const SAMPLE_RATE: u32 = 48_000;
-    const SRC_CHANNELS: usize = 2;
-    // Кадр отправки ~20 мс моно: 48000 * 0.02 = 960 сэмплов.
-    const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize) / 50;
     // WAVE_FORMAT_IEEE_FLOAT (mmreg.h). Константа не всегда экспортится — берём литерал.
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
     // AUDCLNT_BUFFERFLAGS_SILENT (audioclient.h) — литералом, тип флага в
@@ -84,7 +117,11 @@ mod imp {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let path = std::env::temp_dir().join("relay-screen-audio.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             let _ = writeln!(f, "[{ts}] {msg}");
         }
         eprintln!("[screen-audio] {msg}");
@@ -182,7 +219,10 @@ mod imp {
     fn find_webview_exclusion_pid(our_pid: u32) -> u32 {
         let procs = enumerate_processes();
         let parent_of = |pid: u32| -> Option<u32> {
-            procs.iter().find(|(p, _, _)| *p == pid).map(|(_, pp, _)| *pp)
+            procs
+                .iter()
+                .find(|(p, _, _)| *p == pid)
+                .map(|(_, pp, _)| *pp)
         };
         let name_of = |pid: u32| -> String {
             procs
@@ -253,7 +293,7 @@ mod imp {
     }
 
     /// Запустить захват (идемпотентно: второй вызов игнорируется).
-    pub fn start(app: &AppHandle) {
+    pub fn start(app: &AppHandle, channels: u16) {
         let mut guard = SESSION.lock().unwrap();
         if guard.is_some() {
             return;
@@ -262,7 +302,7 @@ mod imp {
         let stop_thread = stop.clone();
         let app = app.clone();
         let handle = std::thread::spawn(move || {
-            if let Err(e) = capture_loop(&app, &stop_thread) {
+            if let Err(e) = capture_loop(&app, &stop_thread, channels) {
                 log(&format!("capture failed: {e:?}"));
             }
         });
@@ -345,7 +385,11 @@ mod imp {
         unknown.cast::<IAudioClient>()
     }
 
-    fn capture_loop(app: &AppHandle, stop: &AtomicBool) -> windows::core::Result<()> {
+    fn capture_loop(
+        app: &AppHandle,
+        stop: &AtomicBool,
+        channels: u16,
+    ) -> windows::core::Result<()> {
         unsafe {
             // COM в MTA (коллбэк активации приходит на потоке пула). S_FALSE (уже
             // инициализировано) — не ошибка.
@@ -389,13 +433,18 @@ mod imp {
             audio_client.Start()?;
             log("capture started");
 
-            // Сообщаем web-UI частоту дискретизации → он строит граф под неё.
+            // За время активации WASAPI пользователь мог начать другой сеанс.
+            if stop.load(Ordering::SeqCst) {
+                let _ = audio_client.Stop();
+                return Ok(());
+            }
             let _ = app.emit(
                 "screen-audio-format",
-                serde_json::json!({ "sampleRate": SAMPLE_RATE }),
+                serde_json::json!({ "sampleRate": SAMPLE_RATE, "channels": channels }),
             );
 
-            let mut mono: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 2);
+            let packet_samples = pcm::packet_samples(channels);
+            let mut pending = Vec::with_capacity(packet_samples * 2);
             // Диагностика уровня: сколько кадров отдали и пик за интервал. Пик ≈ 0
             // при говорящих собеседниках = relay корректно исключён (эха нет);
             // высокий пик, когда играет только relay = всё ещё ловим себя.
@@ -409,7 +458,7 @@ mod imp {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 }
-                while packet != 0 {
+                while packet != 0 && !stop.load(Ordering::SeqCst) {
                     let mut data: *mut u8 = std::ptr::null_mut();
                     let mut frames: u32 = 0;
                     let mut flags: u32 = 0;
@@ -417,28 +466,22 @@ mod imp {
 
                     let n = frames as usize;
                     let silent = (flags & BUFFERFLAGS_SILENT) != 0;
-                    if silent || data.is_null() {
-                        // Пакет тишины: буфер могут не заполнять — гоним нули.
-                        for _ in 0..n {
-                            mono.push(0);
-                        }
+                    let samples = if silent || data.is_null() {
+                        None
                     } else {
-                        let samples =
-                            std::slice::from_raw_parts(data as *const f32, n * SRC_CHANNELS);
-                        for f in 0..n {
-                            let l = samples[f * SRC_CHANNELS];
-                            let r = samples[f * SRC_CHANNELS + 1];
-                            let m = ((l + r) * 0.5).clamp(-1.0, 1.0);
-                            mono.push((m * 32767.0) as i16);
-                        }
-                    }
+                        Some(std::slice::from_raw_parts(
+                            data as *const f32,
+                            n * SRC_CHANNELS,
+                        ))
+                    };
+                    pcm::append(&mut pending, channels, n, samples);
                     capture.ReleaseBuffer(frames)?;
 
                     // Флашим накопленное кадрами ~20 мс. Останов проверяем и
                     // здесь: сеанс, которому сказали умереть, не должен досылать
                     // кадры в уже собранный на стороне web граф.
-                    while !stop.load(Ordering::SeqCst) && mono.len() >= FRAME_SAMPLES {
-                        let chunk: Vec<i16> = mono.drain(..FRAME_SAMPLES).collect();
+                    while !stop.load(Ordering::SeqCst) && pending.len() >= packet_samples {
+                        let chunk = &pending[..packet_samples];
                         let peak = chunk.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
                         if peak > interval_peak {
                             interval_peak = peak;
@@ -451,7 +494,8 @@ mod imp {
                             ));
                             interval_peak = 0;
                         }
-                        emit_frame(app, &chunk);
+                        emit_frame(app, chunk);
+                        pending.drain(..packet_samples);
                     }
 
                     packet = capture.GetNextPacketSize()?;
@@ -481,8 +525,49 @@ mod imp {
 #[cfg(not(target_os = "windows"))]
 mod imp {
     use tauri::AppHandle;
-    pub fn start(_app: &AppHandle) {}
+    pub fn start(_app: &AppHandle, _channels: u16) {}
     pub fn stop() {}
 }
 
 pub use imp::{start, stop};
+
+#[cfg(test)]
+mod tests {
+    use super::{pcm, requested_channels};
+
+    #[test]
+    fn stereo_requires_an_explicit_request() {
+        assert_eq!(requested_channels(r#"{"channels":2}"#), 2);
+        for payload in ["", "null", "{}", r#"{"channels":"2"}"#, r#"{"channels":6}"#] {
+            assert_eq!(requested_channels(payload), 1);
+        }
+    }
+
+    #[test]
+    fn stereo_packet_keeps_channel_order_and_silence() {
+        let mut out = Vec::new();
+        pcm::append(&mut out, 2, 2, Some(&[1.2, 0.0, 0.0, -1.2]));
+        pcm::append(&mut out, 2, 958, None);
+        assert_eq!(pcm::packet_samples(2), 1920);
+        assert_eq!(out.len(), 1920);
+        assert_eq!(out[..4], [32767, 0, 0, -32767]);
+        assert!(out[4..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn legacy_request_preserves_mono_mix_and_duration() {
+        let channels = requested_channels("null");
+        let mut out = Vec::new();
+        pcm::append(
+            &mut out,
+            channels,
+            3,
+            Some(&[1.0, 0.0, 0.0, -1.0, 1.0, -1.0]),
+        );
+        pcm::append(&mut out, channels, 957, None);
+        assert_eq!(pcm::packet_samples(channels), 960);
+        assert_eq!(out.len(), 960);
+        assert_eq!(out[..3], [16383, -16383, 0]);
+        assert!(out[3..].iter().all(|&s| s == 0));
+    }
+}
