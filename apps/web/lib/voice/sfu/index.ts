@@ -115,13 +115,16 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
   function ask<E extends keyof Requests>(
     event: E,
     payload: Requests[E][0],
+    onError?: (reason: string) => void,
   ): Promise<({ ok: true } & Requests[E][1]) | null> {
     const s = sock;
     if (!s) return Promise.resolve(null);
     return new Promise((resolve) => {
       s.timeout(10_000).emit(event, payload, (err: unknown, res: SfuAck<Requests[E][1]>) => {
         if (err || !res || !res.ok) {
-          console.warn(`[sfu] ${event} failed:`, err ?? (res as { error?: string })?.error);
+          const reason = !err && res && !res.ok ? res.error : 'timeout';
+          console.warn(`[sfu] ${event} failed:`, reason);
+          onError?.(reason);
           resolve(null);
           return;
         }

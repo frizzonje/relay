@@ -1,10 +1,18 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '@/lib/i18n';
 import type { VoiceTile } from '@/stores/voice';
+import { unwatchStream, watchStream, toggleFocus } from '@/lib/voice';
 import { VideoTile } from './VideoTile';
+
+vi.mock('@/lib/voice', () => ({
+  watchStream: vi.fn(),
+  unwatchStream: vi.fn(),
+  reportTileView: vi.fn(),
+  toggleFocus: vi.fn(),
+}));
 
 /** Дорожка, которая помнит, кто на неё подписан. */
 class FakeTrack extends EventTarget {
@@ -118,6 +126,132 @@ describe('VideoTile', () => {
       act(() => root.unmount());
       document.cookie = 'relay-lang=; Max-Age=0';
     }
+  });
+
+  describe('watching a screen', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.clearAllMocks();
+    });
+    afterEach(() => {
+      act(() => root.unmount());
+      vi.useRealTimers();
+      document.cookie = 'relay-lang=; Max-Age=0';
+    });
+
+    const show = (peer: VoiceTile, hidden = false) =>
+      act(() => root.render(<VideoTile tile={peer} focused={false} hidden={hidden} />));
+    const advance = (ms: number) =>
+      act(() => {
+        vi.advanceTimersByTime(ms);
+      });
+    const playing = () => ({
+      ...tile(new FakeStream([new FakeTrack()])),
+      screen: true,
+      watch: 'watching' as const,
+    });
+
+    it('allows cancellation during startup and gives the visible video 12 seconds after resume', () => {
+      const peer = playing();
+      show({ ...peer, watch: 'starting' });
+      expect(host.textContent).toContain('Connecting to the stream');
+      expect(host.querySelector('button[aria-label="Stop watching"]')).not.toBeNull();
+      advance(20_000);
+      expect(unwatchStream).not.toHaveBeenCalled();
+      show(peer);
+      advance(11_999);
+      expect(host.textContent).not.toContain('Retry');
+      advance(1);
+      expect(unwatchStream).toHaveBeenCalledWith('peer');
+      show({ ...peer, stream: null, watch: 'offered' });
+      expect(host.textContent).toContain('Could not connect');
+      const retry = Array.from(host.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Retry',
+      );
+      expect(retry?.tabIndex).toBe(0);
+      act(() => {
+        retry!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        retry!.click();
+      });
+      expect(toggleFocus).not.toHaveBeenCalled();
+      expect(watchStream).toHaveBeenCalledWith('peer');
+      expect(host.textContent).not.toContain('Retry');
+    });
+
+    it('restarts the deadline after hiding or reconnecting, and validates loadeddata width', () => {
+      const peer = playing();
+      show(peer);
+      advance(10_000);
+      show(peer, true);
+      advance(15_000);
+      show(peer);
+      advance(10_000);
+      show({ ...peer, state: 'tile.state.reconnecting' });
+      advance(15_000);
+      show(peer);
+      const video = host.querySelector('video')!;
+      act(() => {
+        video.dispatchEvent(new Event('loadeddata'));
+      });
+      advance(11_999);
+      expect(unwatchStream).not.toHaveBeenCalled();
+      advance(1);
+      expect(unwatchStream).toHaveBeenCalledTimes(1);
+    });
+
+    it('a single decoded still frame prevents timeouts even after hiding', () => {
+      const peer = playing();
+      show(peer);
+      const video = host.querySelector('video')!;
+      Object.defineProperty(video, 'videoWidth', { value: 1280 });
+      act(() => {
+        video.dispatchEvent(new Event('loadeddata'));
+      });
+      show(peer, true);
+      show(peer);
+      advance(30_000);
+      expect(unwatchStream).not.toHaveBeenCalled();
+    });
+
+    it('ignores a stale video frame callback and prefers presented frames to loadeddata', () => {
+      show({ ...playing(), watch: 'offered' });
+      const video = host.querySelector('video')!;
+      const frames: VideoFrameRequestCallback[] = [];
+      video.requestVideoFrameCallback = (cb) => frames.push(cb);
+      video.cancelVideoFrameCallback = vi.fn();
+      Object.defineProperty(video, 'videoWidth', { value: 1280 });
+      show(playing());
+      const stale = frames.at(-1)!;
+      show(playing());
+      expect(frames).toHaveLength(2);
+      act(() => {
+        video.dispatchEvent(new Event('loadeddata'));
+        stale(0, {} as VideoFrameCallbackMetadata);
+      });
+      advance(12_000);
+      expect(unwatchStream).toHaveBeenCalledTimes(1);
+      show(playing());
+      act(() => frames.at(-1)!(0, {} as VideoFrameCallbackMetadata));
+      advance(12_000);
+      expect(unwatchStream).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['unsupported', 'Формат не поддерживается'],
+      ['failed', 'Не удалось подключиться'],
+    ] as const)('shows a single localized retry after %s', (watch, reason) => {
+      document.cookie = 'relay-lang=ru';
+      act(() =>
+        root.render(
+          <I18nProvider locale="ru">
+            <VideoTile tile={{ ...playing(), watch }} focused={false} />
+          </I18nProvider>,
+        ),
+      );
+      expect(host.textContent).toContain(reason);
+      expect(host.textContent).toContain('Повторить');
+      expect(host.textContent).not.toContain('Смотреть');
+    });
   });
 
   it('unmounting the tile removes its listeners from a still-live track', () => {

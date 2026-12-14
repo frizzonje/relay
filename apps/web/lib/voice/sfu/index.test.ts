@@ -133,6 +133,7 @@ function makeHost() {
     setScreenSend: vi.fn(),
     setTileState: vi.fn(),
     setTileNet: vi.fn(),
+    setTileWatch: vi.fn(),
   } as unknown as TransportHost & {
     diag: ReturnType<typeof vi.fn>;
     transportLost: ReturnType<typeof vi.fn>;
@@ -313,8 +314,30 @@ async function upAndRunning(host: ReturnType<typeof makeCallHost>) {
   releaseLoad();
   await vi.advanceTimersByTimeAsync(0);
   expect(host.transportUp).toHaveBeenCalled();
-  return s;
+  return Object.assign(s, { sfu });
 }
+
+it.each([
+  ['cannot-consume', 'unsupported'],
+  ['timeout', 'failed'],
+])('отказ %s на экране доходит до плитки как %s', async (error, state) => {
+  const host = makeCallHost();
+  const s = await upAndRunning(host);
+  s.handlers['peer-joined']({ peerId: 'b', name: 'Боря' });
+  s.handlers['new-producer']({
+    peerId: 'b',
+    producer: { source: 'screen', kind: 'video', id: 'pb' },
+  });
+  answer = (event, payload, reply) => {
+    if (event !== 'consume') serverSaysOk(event, payload, reply);
+    else if (error === 'timeout') reply(new Error('timeout'));
+    else reply(null, { ok: false, error });
+  };
+  s.sfu.watch?.('b');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.setTileWatch).toHaveBeenLastCalledWith('b', state);
+  expect(host.transportLost).not.toHaveBeenCalled();
+});
 
 /** Сокет оборвался и вернулся той же сессией. */
 async function blip(s: FakeSocket) {

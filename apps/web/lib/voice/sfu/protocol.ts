@@ -42,6 +42,7 @@ export type Requests = SfuRequests<ClientMedia>;
 export type Ask = <E extends keyof Requests>(
   event: E,
   payload: Requests[E][0],
+  onError?: (reason: string) => void,
 ) => Promise<({ ok: true } & Requests[E][1]) | null>;
 
 // ─────────────────────────────────────────────────────────────────────────
