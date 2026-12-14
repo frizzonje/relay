@@ -10,6 +10,7 @@ import { Logger } from '@nestjs/common';
 import type { types } from 'mediasoup';
 import { Server, Socket } from 'socket.io';
 import { Peer, type TransportParams, producerInfo, RoomsService } from '../media/rooms.service';
+import { watchScreenStart } from '../media/screen-start';
 import { verifySfuToken } from '../token';
 import {
   SFU_SOURCES,
@@ -523,6 +524,7 @@ export class SfuGateway implements OnGatewayConnection {
         this.server.to(client.id).emit('producer-closed', { peerId: owner.id, producerId });
       });
       const source = producerInfo(producer).source;
+      if (source === 'screen') watchScreenStart(transport, consumer, peer.consumers);
       // Вторая половина пары к строчке `produce`: она говорит, что дорожка
       // доехала до сервера, эта — что на неё кто-то подписался. Без неё разрыв
       // «producer есть, картинки нет» неотличим от «никто не подписывался».
