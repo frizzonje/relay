@@ -397,8 +397,8 @@ function StreamCover({
 
       <div
         className={cn(
-          'relative flex flex-col items-center px-4 text-center',
-          failure ? 'gap-2' : 'gap-5 @max-[18rem]:gap-3',
+          'relative flex flex-col items-center px-4 text-center @max-[18rem]:px-2',
+          failure ? 'gap-2 @max-[18rem]:gap-1' : 'gap-5 @max-[18rem]:gap-3',
         )}
       >
         {/* На мелкой плитке аватар не влезает вместе с кнопкой — остаётся кнопка. */}
@@ -464,7 +464,7 @@ function StreamCover({
               </span>
               <span>
                 {t('tile.watch.loading')}
-                <span className="vp-dots inline-block w-[1.2em] text-left" />
+                <span className="vp-dots inline-block w-[1.2em] text-left @max-[18rem]:hidden" />
               </span>
             </span>
           </motion.div>
@@ -480,7 +480,7 @@ function StreamCover({
               e.stopPropagation();
               start();
             }}
-            className="flex items-center gap-2 rounded-full bg-accent-strong py-2 pl-3.5 pr-[18px] text-[13px] font-bold text-bg-app shadow-[0_8px_28px_rgba(0,0,0,0.5)] outline-none transition-[transform,filter] hover:scale-[1.04] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-white/60 active:scale-[0.96]"
+            className="flex items-center gap-2 rounded-full bg-accent-strong py-2 pl-3.5 pr-[18px] @max-[18rem]:py-1.5 text-[13px] font-bold text-bg-app shadow-[0_8px_28px_rgba(0,0,0,0.5)] outline-none transition-[transform,filter] hover:scale-[1.04] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-white/60 active:scale-[0.96]"
           >
             <Icon name={failure ? 'rotate-ccw' : 'play'} className="text-[14px]" />
             {t(failure ? 'tile.watch.retry' : 'tile.watch')}
