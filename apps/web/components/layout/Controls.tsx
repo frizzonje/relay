@@ -9,7 +9,7 @@ import { useDismiss } from '@/lib/use-dismiss';
 import { useUiStore } from '@/stores/ui';
 import { useVoiceStore, type ScreenMode } from '@/stores/voice';
 import { useSetting } from '@/stores/config';
-import { resolveProfile, type ScreenProfile } from '@/lib/voice/screen-profile';
+import { resolveProfile, screenTransport, type ScreenProfile } from '@/lib/voice/screen-profile';
 import {
   toggleMic,
   toggleCamera,
@@ -48,7 +48,7 @@ function CtlBtn({
       aria-label={title}
       onClick={onClick}
       className={cn(
-        'grid h-10 w-10 place-items-center rounded-[10px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-line-strong',
+        'grid h-10 w-10 shrink-0 place-items-center rounded-[10px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-line-strong @max-[16rem]:w-9',
         'bg-bg-active text-text hover:bg-line-strong',
         off && '!bg-accent-strong !text-bg-app hover:!brightness-95',
         live && '!bg-ok !text-bg-app hover:!brightness-95',
@@ -330,7 +330,7 @@ function SegToggle({ children }: { children: ReactNode }) {
   return (
     <div
       title={t('controls.screen.mode')}
-      className="flex animate-seg-pop items-center gap-0.5 self-center rounded-[27px] border border-white/[0.08] bg-black/[0.28] p-1 shadow-[inset_0_1px_2px_rgba(0,0,0,0.35)]"
+      className="flex animate-seg-pop items-center gap-0.5 self-center rounded-[27px] border border-white/[0.08] bg-black/[0.28] p-1 shadow-[inset_0_1px_2px_rgba(0,0,0,0.35)] @max-[32rem]:order-last"
     >
       {children}
     </div>
@@ -345,13 +345,15 @@ function SegToggle({ children }: { children: ReactNode }) {
 function useScreenProfiles(): Record<ScreenMode, ScreenProfile> {
   const setups = useVoiceStore((s) => s.screenSetups);
   const via = useVoiceStore((s) => s.callVia);
+  const room = useUiStore((s) => s.voiceRoom);
+  const transport = screenTransport(via, room);
   const maxHeight = Number(useSetting<string>('voice.screenMaxHeight'));
   const maxBitrate = useSetting<number>('voice.screenBitrateKbps') * 1000;
   const of = (mode: ScreenMode) =>
     resolveProfile({
       mode,
       setups,
-      transport: via === 'p2p' ? 'mesh' : 'sfu',
+      transport,
       maxHeight,
       maxBitrate,
     });
@@ -381,9 +383,14 @@ export function Controls() {
   if (view !== 'voice') return null;
 
   return (
-    <div className="relative flex h-16 shrink-0 items-center justify-center gap-2 border-t border-line bg-bg-main px-4 max-md:h-auto max-md:py-2.5 max-md:pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+    <div className="@container relative flex min-h-16 shrink-0 flex-wrap items-center justify-center gap-2 border-t border-line bg-bg-main px-2 py-2 max-md:py-2.5 max-md:pb-[max(0.625rem,env(safe-area-inset-bottom))]">
       {/* Слева: живой эквалайзер «я говорю» + RTT-метка (раздел 02 референса) */}
-      <div className="pointer-events-none absolute left-4 flex items-center gap-3">
+      <div
+        className={cn(
+          'pointer-events-none absolute left-4 flex items-center gap-3',
+          screenOn ? '@max-[44rem]:hidden' : '@max-[28rem]:hidden',
+        )}
+      >
         {micOn && (
           <div className="flex h-4 items-end gap-[3px]" aria-hidden>
             {[0.5, 0.34, 0.62].map((d, i) => (
@@ -474,7 +481,7 @@ export function Controls() {
           ))}
         </SegToggle>
       )}
-      <span className="mx-1 h-6 w-px bg-line-strong" />
+      <span className="mx-1 h-6 w-px bg-line-strong @max-[32rem]:hidden" />
       <CtlBtn title={t('voice.leave')} icon="phone-off" hangup onClick={() => leaveVoice()} />
     </div>
   );

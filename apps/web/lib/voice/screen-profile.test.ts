@@ -5,11 +5,20 @@ import {
   meshScreenEncoding,
   parseSetup,
   resolveProfile,
+  screenTransport,
   screenProbe,
   setupBitrate,
   sfuScreenEncodings,
   type ProfileInput,
 } from './screen-profile';
+
+it('профиль зависит от режима и адреса комнаты, а не от количества зрителей', () => {
+  const dm = 'voice:dm-0123456789abcdef01234567';
+  expect(screenTransport('p2p', dm)).toBe('call');
+  expect(screenTransport('p2p', 'voice:болталка')).toBe('mesh');
+  expect(screenTransport('sfu', dm)).toBe('sfu');
+  expect(screenTransport('p2p', null)).toBe('mesh');
+});
 
 const base: ProfileInput = {
   mode: 'quality',

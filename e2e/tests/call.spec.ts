@@ -162,6 +162,10 @@ test('звонок принят — доказано состоянием RTCPee
   await connected(boris);
 
   await anya.getByRole('button', { name: 'Share the screen' }).click();
+  await expect(anya.getByRole('button', { name: 'Picture', exact: true })).toHaveAttribute(
+    'title',
+    /1440p/,
+  );
   const watch = boris.getByRole('button', { name: 'Watch', exact: true });
   await expect(watch).toBeVisible();
   expect((await received(boris)).frames).toBe(0);

@@ -1,7 +1,8 @@
 'use client';
 
 import { toast } from 'sonner';
-import { isCallRoom, type VoicePresence } from '@relay/shared';
+import type { VoicePresence } from '@relay/shared';
+import { screenTransport } from './screen-profile';
 import { getSocket } from '@/lib/socket';
 import { request, requestWithin } from '@/lib/request';
 import { getSfx } from '@/lib/sfx';
@@ -1027,7 +1028,7 @@ export function initVoice() {
     publish: (what) => (what === 'camera' ? tx().publishVideo() : tx().publishScreen()),
     unpublish: (what) => (what === 'camera' ? tx().unpublishVideo() : tx().unpublishScreen()),
     retune: () => tx().retuneVideo(),
-    transport: () => (roomMode === 'sfu' ? 'sfu' : room && isCallRoom(room) ? 'call' : 'mesh'),
+    transport: () => screenTransport(roomMode, room),
     syncStore: syncMediaState,
     announce: broadcastMediaState,
   });
