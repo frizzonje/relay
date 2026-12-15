@@ -3,7 +3,7 @@ import type { Device } from 'mediasoup-client/types';
 import { pickScreenCodec } from './screen-codec';
 const h264 = { kind: 'video', mimeType: 'video/H264' };
 const vp8 = { kind: 'video', mimeType: 'video/VP8' };
-const device = { rtpCapabilities: { codecs: [vp8, h264] } } as unknown as Device;
+const device = { sendRtpCapabilities: { codecs: [vp8, h264] } } as unknown as Device;
 const profile = { height: 1440, fps: 60, bitrate: 13_000_000 };
 afterEach(() => vi.unstubAllGlobals());
 it('без API штатный VP8, для WebKit сохраняется предпочтение H264', async () => {
@@ -20,4 +20,13 @@ it('WebKit: исключение API отличается от явного от
   vi.stubGlobal('navigator', { userAgent: 'AppleWebKit/605', mediaCapabilities: { encodingInfo } });
   expect(await pickScreenCodec(device, profile, {})).toEqual(h264);
   expect(await pickScreenCodec(device, profile, {})).toBeUndefined();
+});
+
+it('выбор кодека учитывает только возможности отправки', async () => {
+  const asymmetric = {
+    rtpCapabilities: { codecs: [h264] },
+    sendRtpCapabilities: { codecs: [vp8] },
+  } as unknown as Device;
+  const choice = await pickScreenCodec(asymmetric, profile, {});
+  expect(choice).toBeUndefined();
 });

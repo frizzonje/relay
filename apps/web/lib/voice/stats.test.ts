@@ -210,7 +210,7 @@ describe('readSendVideo', () => {
    * У трансляции два слоя simulcast. Плашка показывает верхний из тех, что
    * реально идут, а битрейт — сумму всех: столько уходит с аплинка.
    */
-  it('верхний живой слой, сумма байтов и признак видеокарты', () => {
+  it('верхний живой слой и признак видеокарты до первого замера скорости', () => {
     const send = readSendVideo(
       report(
         { id: 'codec', type: 'codec', mimeType: 'video/VP8' },
@@ -242,7 +242,7 @@ describe('readSendVideo', () => {
       width: 2560,
       height: 1440,
       fps: 45,
-      bytesSent: 10_000,
+      kbps: null,
       codec: 'VP8',
       hardware: true,
       limit: 'ok',
@@ -261,7 +261,7 @@ describe('readSendVideo', () => {
         },
       ),
     );
-    expect(send).toMatchObject({ height: 720, hardware: null, limit: 'cpu', bytesSent: 15 });
+    expect(send).toMatchObject({ height: 720, hardware: null, limit: 'cpu', kbps: null });
   });
 
   it('видео ещё не пошло — плашке нечего показать', () => {
@@ -283,10 +283,10 @@ describe('createSendSampler', () => {
   it('замерший верхний слой сохраняет причину ограничения, но уступает работающему', () => {
     const meter = createSendSampler();
     const high = { ...row(1440, 20), qualityLimitationReason: 'bandwidth' };
-    meter.read(report(row(720, 10), high));
-    expect(meter.read(report(row(720, 40), { ...high, bytesSent: 21000 }))).toMatchObject({
+    meter.read(report(row(720, 10), high), 0);
+    expect(meter.read(report(row(720, 40), { ...high, bytesSent: 21000 }), 1000)).toMatchObject({
       height: 720,
-      bytesSent: 61000,
+      kbps: 248,
       limit: 'bandwidth',
     });
     expect(meter.read(report(row(720, 40), high))).toBeNull();
@@ -302,6 +302,13 @@ describe('createSendSampler', () => {
     expect(a.read(report(row(720, 30, 7)))?.height).toBe(720);
     expect(a.read(report(row(720, 1, 7)))?.height).toBe(720);
     expect(a.read(report({ ...row(720, 1, 8), framesPerSecond: 0 }))).toBeNull();
+  });
+  it('после смены SSRC или сброса счётчика ждёт новый интервал', () => {
+    const m = createSendSampler();
+    m.read(report(row(720, 20)), 0);
+    expect(m.read(report(row(720, 1000, 7)), 1000)?.kbps).toBeNull();
+    expect(m.read(report(row(720, 1, 7)), 2000)?.kbps).toBeNull();
+    expect(m.read(report(row(720, 11, 7)), 3000)?.kbps).toBe(80);
   });
   it('без кадров сравнивает байты по ключу отчёта', () => {
     const m = createSendSampler();

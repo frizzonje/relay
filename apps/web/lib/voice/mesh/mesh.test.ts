@@ -424,6 +424,7 @@ describe('mesh — трансляция по кнопке «Смотреть»',
     pc.senders.filter((s) => (s.track as { kind?: string } | null)?.kind === 'video');
 
   const screenTrack = {
+    readyState: 'live',
     kind: 'video',
     contentHint: '',
     getSettings: () => ({ height: 720, displaySurface: 'monitor' }),

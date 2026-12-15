@@ -1142,3 +1142,32 @@ describe('одна подписка на дорожку', () => {
     });
   });
 });
+
+it.each([true, false])(
+  'закрытие транспорта и producerclose дают одно событие, транспорт первый %s',
+  async (transportFirst) => {
+    const a = await publishing('room', 'a', 'screen');
+    const b = await withTransport('room', 'b');
+    await gw.handleConsume(sock(b.s), {
+      transportId: b.transportId,
+      producerId: a.producerId,
+      rtpCapabilities: { codecs: [] },
+    });
+    const closeTransport = () => gw.handleCloseTransport(sock(a.s), { transportId: a.transportId });
+    if (transportFirst) closeTransport();
+    workers.routers[0].transports.flatMap((t) => t.consumed)[0].fire('producerclose');
+    if (!transportFirst) closeTransport();
+    expect(b.s.all('producer-closed')).toEqual([{ peerId: 'a', producerId: a.producerId }]);
+  },
+);
+
+it('закрытие транспорта снимает предложение смотреть даже без подписки', async () => {
+  const a = await publishing('room', 'a', 'screen');
+  const b = await connect('room', 'b');
+  expect(b.last('welcome')).toMatchObject({
+    peers: [{ peerId: 'a', producers: [{ id: a.producerId }] }],
+  });
+  gw.handleCloseTransport(sock(a.s), { transportId: a.transportId });
+  expect(gw.handleSnapshot(sock(b))).toMatchObject({ peers: [{ producers: [] }] });
+  expect(b.last('producer-closed')).toEqual({ peerId: 'a', producerId: a.producerId });
+});

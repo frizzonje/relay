@@ -3,7 +3,7 @@
 import type { UplinkStatus } from '@/stores/voice';
 import type { TransportHost } from '../types';
 import { gradeQuality, pingGrade } from '../quality';
-import { createScreenSendMeter, mergeSendVideo } from '../screen-send';
+import { reportScreenSend, mergeSendVideo } from '../screen-send';
 import {
   netDelta,
   createSendSampler,
@@ -80,7 +80,6 @@ export function createMetrics({
   const netHistory = new Map<string, NetSnapshot>();
   // Плашка своей трансляции: напрямую поток уходит каждому собеседнику свой,
   // и на плашке — их сумма, а не размер захвата.
-  const sendMeter = createScreenSendMeter(host);
   function connection(id: string, pc: RTCPeerConnection) {
     const telemetry = createScreenTelemetry((event, detail) =>
       host.diag(event, event === 'screen tx' ? `${id} ${detail}` : detail),
@@ -125,7 +124,6 @@ export function createMetrics({
       if (!state || state.pc !== peer.pc) {
         state = connection(id, peer.pc);
         screens.set(id, state);
-        sendMeter.reset();
       }
       state.telemetry.rx(id, watching && watchingScreen(id) ? report : null, null);
       // Видео-sender в mesh общий у камеры и экрана: при идущей трансляции
@@ -135,16 +133,17 @@ export function createMetrics({
         state.track = track;
         state.sampler.reset();
         state.telemetry.tx(null);
-        sendMeter.reset();
       }
       if (host.screenOn()) {
         const send = track && track === host.videoTrack() && receivesScreen(id);
+        if (!send) state.sampler.reset();
         const video = send ? state.sampler.read(report) : null;
         state.telemetry.tx(send ? report : null);
         snap.uplink = video?.limit ?? 'ok';
         sends.push(video);
       }
     }
+    for (const [id, state] of screens) if (!snaps.has(id)) state.sampler.reset();
     return { snaps, sends };
   }
 
@@ -237,7 +236,11 @@ export function createMetrics({
       // Сверяем все снимки с одной таблицей перед обновлением истории.
       const live = peers();
       const { snaps, sends } = summarize(samples, live);
-      sendMeter.report(mergeSendVideo(sends), ![...live.keys()].some((id) => receivesScreen(id)));
+      reportScreenSend(
+        host,
+        mergeSendVideo(sends),
+        ![...live.keys()].some((id) => receivesScreen(id)),
+      );
       updatePing(live, snaps);
       // Палочки — до сторожа: сторож чинит связь, и после его ступени снимок
       // этого тика описывал бы соединение, которого уже нет.
@@ -256,14 +259,12 @@ export function createMetrics({
 
     forget(peerId) {
       screens.delete(peerId);
-      sendMeter.reset();
       netHistory.delete(peerId);
     },
 
     reset() {
       screens.clear();
       netHistory.clear();
-      sendMeter.reset();
       host.setScreenSend(null);
     },
   };

@@ -132,3 +132,14 @@ it('тишина у звука экрана без микрофона не пе�
   expect(restartIce).not.toHaveBeenCalled();
   expect(rebuild).not.toHaveBeenCalled();
 });
+
+it('звук экрана подтверждает исправность приёма при молчащем микрофоне', async () => {
+  const { run, restartIce, rebuild, ask } = setup([
+    audio('silent-mic', () => false),
+    { ...audio('other-peer', () => true), source: 'screen-audio' },
+  ]);
+  await run(40_000);
+  expect(ask).toHaveBeenCalledWith('resume', { consumerId: 'c-silent-mic' });
+  expect(restartIce).not.toHaveBeenCalled();
+  expect(rebuild).not.toHaveBeenCalled();
+});

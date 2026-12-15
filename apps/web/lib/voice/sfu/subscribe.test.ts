@@ -19,6 +19,7 @@ function setup(
   opts: {
     gate?: Promise<void>;
     deferred?: boolean;
+    receiverGate?: Promise<void>;
     reject?: (event: string, id: string) => string | undefined | Promise<string | undefined>;
   } = {},
 ) {
@@ -65,19 +66,22 @@ function setup(
   );
   const transport = {
     id: 'recv',
-    consume: vi.fn(async (o: { id: string; producerId: string; kind: string }) => ({
-      id: o.id,
-      producerId: o.producerId,
-      kind: o.kind,
-      closed: false,
-      track: { muted: false, addEventListener: vi.fn() },
-      close: vi.fn(),
-    })),
+    consume: vi.fn(async (o: { id: string; producerId: string; kind: string }) => {
+      await opts.receiverGate;
+      return {
+        id: o.id,
+        producerId: o.producerId,
+        kind: o.kind,
+        closed: false,
+        track: { muted: false, addEventListener: vi.fn() },
+        close: vi.fn(),
+      };
+    }),
   };
   const subscriber = createSubscriber({
     host,
     recvTransport: () => (opts.deferred ? null : (transport as unknown as Transport)),
-    device: () => ({ rtpCapabilities: {} }) as unknown as Device,
+    device: () => ({ recvRtpCapabilities: {} }) as unknown as Device,
     ask: ask as never,
     linked: () => true,
   });
@@ -154,8 +158,25 @@ describe('трансляция по кнопке «Смотреть»', () => {
     expect(asked('close-consumer')).toEqual([{ consumerId: 'c-a:screen' }]);
   });
 
+  it.each(['no-consumer', 'timeout'])(
+    'не повторяет закрытие после %s и смены транспорта',
+    async (reason) => {
+      const { subscriber, asked } = setup({
+        reject: (event) => (event === 'close-consumer' ? reason : undefined),
+      });
+      subscriber.addPeer('a', 'Аня');
+      await subscriber.consume('a', info('a', 'screen'));
+      await subscriber.watch('a');
+      subscriber.unwatch('a');
+      await Promise.resolve();
+      if (reason === 'timeout') subscriber.detachInFlight();
+      subscriber.retryClosures();
+      expect(asked('close-consumer')).toHaveLength(1);
+    },
+  );
+
   it('«Перестать» посреди подписки — поток не приходит, серверу сказано', async () => {
-    const { subscriber, asked } = setup();
+    const { subscriber, asked, transport } = setup();
     subscriber.addPeer('a', 'Аня');
     await subscriber.consume('a', info('a', 'screen'));
 
@@ -165,6 +186,7 @@ describe('трансляция по кнопке «Смотреть»', () => {
 
     expect(subscriber.entries()).toEqual([]);
     expect(asked('close-consumer')).toEqual([{ consumerId: 'c-a:screen' }]);
+    expect(transport.consume).not.toHaveBeenCalled();
     expect(asked('resume')).toHaveLength(0);
   });
 
@@ -448,9 +470,10 @@ describe('дорожка кончилась, пока на неё подписы
 
   it('приём разобрали и собрали заново — новая подписка того же потока живёт', async () => {
     const { gate, open } = held();
-    const { subscriber, transport } = setup({ gate });
+    const { subscriber, transport } = setup({ receiverGate: gate });
     subscriber.addPeer('a', 'Аня');
     const stale = subscriber.consume('a', info('a', 'mic'));
+    await vi.waitFor(() => expect(transport.consume).toHaveBeenCalledOnce());
     subscriber.clear();
     subscriber.addPeer('a', 'Аня');
     const fresh = subscriber.consume('a', info('a', 'mic'));
@@ -469,9 +492,10 @@ describe('дорожка кончилась, пока на неё подписы
    */
   it('пересборка забирает и подписки в полёте — их можно подписать заново', async () => {
     const { gate, open } = held();
-    const { subscriber, transport } = setup({ gate });
+    const { subscriber, transport } = setup({ receiverGate: gate });
     subscriber.addPeer('a', 'Аня');
     const stale = subscriber.consume('a', info('a', 'mic'));
+    await vi.waitFor(() => expect(transport.consume).toHaveBeenCalledOnce());
     const again = subscriber.detachInFlight();
     expect(again.map(({ peerId, info: i }) => [peerId, i.id])).toEqual([['a', 'a:mic']]);
     const fresh = subscriber.consume('a', info('a', 'mic'));

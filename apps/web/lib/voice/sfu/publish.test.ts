@@ -2,6 +2,7 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { Device, Transport } from 'mediasoup-client/types';
 import type { TransportHost } from '../types';
 import { createPublisher } from './publish';
+import { SignalingError } from './protocol';
 
 vi.mock('@/stores/config', () => ({ setting: () => 128 }));
 
@@ -91,7 +92,8 @@ describe('трансляция и приоритеты', () => {
     const publisher = createPublisher({
       host,
       sendTransport: () => transport,
-      device: () => ({ canProduce: () => true, rtpCapabilities: { codecs } }) as unknown as Device,
+      device: () =>
+        ({ canProduce: () => true, sendRtpCapabilities: { codecs } }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
     return {
@@ -214,7 +216,7 @@ describe('кодировщик трансляции', () => {
       device: () =>
         ({
           canProduce: () => true,
-          rtpCapabilities: { codecs },
+          sendRtpCapabilities: { codecs },
         }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
@@ -252,6 +254,18 @@ describe('кодировщик трансляции', () => {
     expect(host.screenFailed).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });
+  it.each(['recover', 'reject'] as const)(
+    'ошибка сигналинга %s не запускает запасной кодек',
+    async (action) => {
+      const { publisher, produce, host } = setup(true);
+      produce.mockRejectedValueOnce(new SignalingError('produce', action));
+      await publisher.syncVideo();
+      expect(produce).toHaveBeenCalledOnce();
+      if (action === 'reject') expect(host.screenFailed).toHaveBeenCalledWith(screen);
+      else expect(host.screenFailed).not.toHaveBeenCalled();
+      vi.unstubAllGlobals();
+    },
+  );
   it('исчерпав варианты, завершает только данный показ', async () => {
     const { publisher, produce, host } = setup(true);
     produce.mockRejectedValue(new Error('refused'));
@@ -423,7 +437,7 @@ describe('спрос на трансляцию', () => {
       host,
       sendTransport: () => transport,
       device: () =>
-        ({ canProduce: () => true, rtpCapabilities: { codecs: [] } }) as unknown as Device,
+        ({ canProduce: () => true, sendRtpCapabilities: { codecs: [] } }) as unknown as Device,
       ask: vi.fn(async () => null),
     });
     const demand = (needed: boolean, revision: number, producerId = 'v1') =>
@@ -494,6 +508,29 @@ describe('спрос на трансляцию', () => {
     publisher.closeAll();
     await vi.advanceTimersByTimeAsync(2000);
     expect(v.setParameters).toHaveBeenCalledTimes(1);
+    expect(publisher.screenIdle()).toBe(false);
+  });
+
+  it('последний зритель будит все слои даже при двух медленных паузах', async () => {
+    const { publisher, demand, v } = setup();
+    await publisher.syncVideo();
+    const write = v.setParameters.getMockImplementation()!;
+    const finish: Array<() => void> = [];
+    v.setParameters.mockImplementation(async (params) => {
+      if (!params.encodings[0].active) await new Promise<void>((resolve) => finish.push(resolve));
+      await write(params);
+    });
+    demand(false, 0);
+    await vi.advanceTimersByTimeAsync(1500);
+    demand(true, 1);
+    demand(false, 2);
+    await vi.advanceTimersByTimeAsync(1500);
+    finish.shift()!();
+    await vi.advanceTimersByTimeAsync(0);
+    demand(true, 3);
+    finish.shift()?.();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(v.getParameters().encodings.map((e) => e.active)).toEqual([true, true]);
     expect(publisher.screenIdle()).toBe(false);
   });
 });

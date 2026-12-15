@@ -43,7 +43,11 @@ export interface SubscribeDeps {
   linked(): boolean;
 }
 
+type ScreenOffers = Map<string, Partial<Record<'screen' | 'screen-audio', string>>>;
+
 export interface Subscriber {
+  /** Объявления до начала сверки, включая ещё не выбранные зрителем. */
+  screenOffers(): ScreenOffers;
   /**
    * Подписаться на дорожку — если она нам нужна. Трансляцию (экран и её звук)
    * берём, только когда зритель нажал «Смотреть»; до того лишь запоминаем, что
@@ -56,6 +60,8 @@ export interface Subscriber {
   unwatch(peerId: string): void;
   /** Подписаться на всё, что объявилось, пока транспорт ещё не стоял. */
   drainPending(): Promise<void>;
+  /** Дослать неподтверждённые закрытия после восстановления того же сокета. */
+  retryClosures(): void;
   /** Сначала принять весь снимок без ожидания сети. Закрытие отменит и ожидающую подписку. */
   queue(peerId: string, info: SfuProducerInfo): void;
   /** Перестать слушать дорожку. Сама дорожка у собеседника может и жить дальше. */
@@ -114,6 +120,8 @@ export function createSubscriber({
   const pending = new Map<string, Subscription>();
   // Объект попытки служит жетоном. Отмена сразу освобождает id для повтора.
   const consuming = new Map<string, Subscription>();
+  // Идентификатор consumer уникален для попытки. Повтор не затронет новый просмотр.
+  const closing = new Set<string>();
   // Высота плитки трансляции на экране зрителя в пикселях устройства — по
   // собеседнику; и что мы уже попросили у сервера для каждой подписки экрана.
   const viewPx = new Map<string, number>();
@@ -308,6 +316,14 @@ export function createSubscriber({
     }
   }
 
+  async function closeRemote(consumerId: string) {
+    closing.add(consumerId);
+    const ok = await ask('close-consumer', { consumerId }, (reason) => {
+      if (reason === 'no-consumer') closing.delete(consumerId);
+    });
+    if (ok) closing.delete(consumerId);
+  }
+
   /**
    * Перестать слушать дорожку по своей воле — и сказать об этом серверу.
    * `dropConsumer` закрывает подписку только у нас: когда дорожку закрыл сам
@@ -319,7 +335,7 @@ export function createSubscriber({
     consuming.delete(producerId);
     const entry = consumers.get(producerId);
     if (!entry) return;
-    void ask('close-consumer', { consumerId: entry.consumer.id });
+    void closeRemote(entry.consumer.id);
     dropConsumer(producerId);
   }
 
@@ -356,7 +372,8 @@ export function createSubscriber({
     pending.delete(info.id);
     const attempt = { peerId, info };
     consuming.set(info.id, attempt);
-    const current = () => consuming.get(info.id) === attempt;
+    const current = () =>
+      consuming.get(info.id) === attempt && transport === recvTransport() && !transport.closed;
     let reason: string | undefined;
     let c: ConsumerPayload | undefined;
     let consumer: Consumer;
@@ -366,7 +383,7 @@ export function createSubscriber({
         {
           transportId: transport.id,
           producerId: info.id,
-          rtpCapabilities: dev.rtpCapabilities,
+          rtpCapabilities: dev.recvRtpCapabilities,
         },
         (error) => (reason = error),
       );
@@ -379,6 +396,10 @@ export function createSubscriber({
         return;
       }
       c = res.consumer;
+      if (!current()) {
+        if (transport === recvTransport()) void closeRemote(c.id);
+        return;
+      }
       consumer = await transport.consume({
         id: c.id,
         producerId: c.producerId,
@@ -386,18 +407,18 @@ export function createSubscriber({
         rtpParameters: c.rtpParameters,
       });
       if (!current()) {
-        if (transport === recvTransport()) void ask('close-consumer', { consumerId: c.id });
+        if (transport === recvTransport()) void closeRemote(c.id);
         consumer.close();
         return;
       }
     } catch {
-      if (c && transport === recvTransport()) void ask('close-consumer', { consumerId: c.id });
+      if (c && transport === recvTransport()) void closeRemote(c.id);
       if (!current()) return;
       host.diag('sfu consume failed', `${info.source} ${info.kind}`);
       if (info.source === 'screen') failScreen(peerId);
       return;
     } finally {
-      if (current()) consuming.delete(info.id);
+      if (consuming.get(info.id) === attempt) consuming.delete(info.id);
     }
     consumers.set(c.producerId, { producerId: c.producerId, consumer, peerId, source: c.source });
     // Единственное доказательство, что пакеты реально пошли: дорожка consumer'а
@@ -463,6 +484,21 @@ export function createSubscriber({
     queue(peerId, info) {
       if (wanted(peerId, info) && !consumers.has(info.id) && !consuming.has(info.id))
         pending.set(info.id, { peerId, info });
+    },
+
+    screenOffers() {
+      const offers: ScreenOffers = new Map();
+      for (const [peerId, stream] of streams) {
+        offers.set(peerId, {
+          screen: stream.screen?.id,
+          'screen-audio': stream['screen-audio']?.id,
+        });
+      }
+      return offers;
+    },
+
+    retryClosures() {
+      for (const id of closing) void closeRemote(id);
     },
 
     async drainPending() {
@@ -562,12 +598,14 @@ export function createSubscriber({
     sayTileState,
 
     detachInFlight() {
+      closing.clear();
       const again = [...consuming.values()];
       consuming.clear();
       return again;
     },
 
     clear() {
+      closing.clear();
       pending.clear();
       consuming.clear();
       streams.clear();

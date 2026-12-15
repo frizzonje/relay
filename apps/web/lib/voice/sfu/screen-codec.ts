@@ -11,7 +11,7 @@ export function isH264(codec: RtpCodecCapability | undefined): boolean {
 /** Для двух пространственных слоёв без SVC подходят VP8 и H264. */
 export function screenCodecs(device: Device) {
   const codecs =
-    device.rtpCapabilities.codecs?.filter(
+    device.sendRtpCapabilities.codecs?.filter(
       (c) => c.kind === 'video' && c.mimeType.toLowerCase() !== 'video/rtx',
     ) ?? [];
   const vp8 = codecs.find((c) => c.mimeType.toLowerCase() === 'video/vp8');

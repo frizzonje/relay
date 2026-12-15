@@ -365,10 +365,10 @@ export class SfuGateway implements OnGatewayConnection {
       // Сверяемся уже после ожидания: два встречных `produce` иначе оба
       // проскочили бы проверку.
       for (const old of [...peer.producers.values()]) {
-        if (producerInfo(old).source === source) this.dropProducer(client, peer, old);
+        if (producerInfo(old).source === source) this.dropProducer(peer, old);
       }
       peer.producers.set(producer.id, producer);
-      producer.on('transportclose', () => peer.producers.delete(producer.id));
+      producer.on('transportclose', () => this.withdrawProducer(peer, producer));
       const demand =
         source === 'screen' || source === 'screen-audio'
           ? { producerId: producer.id, needed: false, revision: 0 }
@@ -394,17 +394,21 @@ export class SfuGateway implements OnGatewayConnection {
     const id = typeof payload?.producerId === 'string' ? payload.producerId : '';
     const producer = peer.producers.get(id);
     if (!producer) return fail('no-producer');
-    this.dropProducer(client, peer, producer);
+    this.dropProducer(peer, producer);
     return { ok: true };
   }
 
-  private dropProducer(client: Socket, peer: Peer, producer: types.Producer): void {
+  private dropProducer(peer: Peer, producer: types.Producer): void {
     producer.close();
-    peer.producers.delete(producer.id);
-    // Своих consumer'ов остальные закроют сами по этому событию — mediasoup
-    // закрывает их на той стороне, но клиенту нужно снять плитку/дорожку.
-    client
+    this.withdrawProducer(peer, producer);
+  }
+
+  /** Объявление видит вся комната, в том числе ещё не подписавшиеся зрители. */
+  private withdrawProducer(peer: Peer, producer: types.Producer): void {
+    if (!peer.producers.delete(producer.id)) return;
+    this.server
       .to(roomKey(peer.room))
+      .except(peer.socketId)
       .emit('producer-closed', { peerId: peer.id, producerId: producer.id });
   }
 
@@ -520,9 +524,8 @@ export class SfuGateway implements OnGatewayConnection {
           temporalLayer: layers?.temporalLayer ?? null,
         });
       });
-      consumer.on('producerclose', () => {
-        this.server.to(client.id).emit('producer-closed', { peerId: owner.id, producerId });
-      });
+      // Порядок producerclose и transportclose не задан. Рассылает первый.
+      consumer.on('producerclose', () => this.withdrawProducer(owner, producer));
       const source = producerInfo(producer).source;
       if (source === 'screen') watchScreenStart(transport, consumer, peer.consumers);
       // Вторая половина пары к строчке `produce`: она говорит, что дорожка

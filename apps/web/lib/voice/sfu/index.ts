@@ -12,7 +12,7 @@ import type { Transport } from 'mediasoup-client/types';
 import { io, type Socket } from 'socket.io-client';
 import { tx } from '@/lib/i18n';
 import type { TransportHost, VoiceTransport } from '../types';
-import { type Requests, type WelcomePayload } from './protocol';
+import { SignalingError, type Requests, type WelcomePayload } from './protocol';
 import { createPublisher } from './publish';
 import { createMetrics } from './metrics';
 import { createLadder } from './recovery';
@@ -60,7 +60,7 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
   let recvTransport: Transport | null = null;
   // Идёт ступень 2: она сама публикует и подписывается заново, и сверка после
   // обрыва поверх неё только наплодила бы дубли (см. `resync`).
-  let rebuilding = false;
+  let rebuilding: Socket | null = null;
 
   // Свои дорожки живут отдельным предметом: их заводит, подменяет и закрывает
   // только он, а транспорт спрашивает у нас — лестница его пересобирает.
@@ -129,7 +129,8 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     return new Promise((resolve) => {
       s.timeout(10_000).emit(event, payload, (err: unknown, res: SfuAck<Requests[E][1]>) => {
         if (err || !res || !res.ok) {
-          const reason = !err && res && !res.ok ? res.error : 'timeout';
+          const reason =
+            !err && res && !res.ok ? res.error : s.connected ? 'timeout' : 'disconnected';
           console.warn(`[sfu] ${event} failed:`, reason);
           onError?.(reason);
           resolve(null);
@@ -144,30 +145,61 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
 
   /** Создаёт транспорт нужного направления и вешает на него обработчики. */
   async function openTransport(direction: 'send' | 'recv'): Promise<Transport | null> {
-    if (!device) return null;
+    const dev = device;
+    if (!dev) return null;
     const res = await ask('create-transport', { direction });
-    if (!res) return null;
-    const transport =
-      direction === 'send'
-        ? device.createSendTransport(res.params)
-        : device.createRecvTransport(res.params);
+    if (!res || dev !== device) return null;
+    let transport: Transport;
+    try {
+      transport =
+        direction === 'send'
+          ? dev.createSendTransport(res.params)
+          : dev.createRecvTransport(res.params);
+    } catch (error) {
+      void ask('close-transport', { transportId: res.params.id });
+      throw error;
+    }
 
+    function signalingFailure(reason: string) {
+      if (reason === 'produce-failed') return new Error(reason);
+      if (reason === 'listen-only' || reason === 'bad-kind' || reason === 'bad-source')
+        return new SignalingError(reason, 'reject');
+      // При обрыве сокета публикации восстановит resync. При таймауте
+      // на живом сокете события connect уже не дождёмся.
+      if (
+        (transport === sendTransport || transport === recvTransport) &&
+        sock?.connected &&
+        reason !== 'disconnected'
+      ) {
+        ladder.giveUp(ladder.isUp() ? 'lost' : 'setup');
+      }
+      return new SignalingError(reason, 'recover');
+    }
     transport.on('connect', ({ dtlsParameters }, done, fail) => {
-      void ask('connect-transport', { transportId: transport.id, dtlsParameters }).then((ok) =>
-        ok ? done() : fail(new Error('connect-transport failed')),
-      );
+      let reason = 'disconnected';
+      void ask(
+        'connect-transport',
+        { transportId: transport.id, dtlsParameters },
+        (error) => (reason = error),
+      ).then((ok) => (ok ? done() : fail(signalingFailure(reason))));
     });
 
     if (direction === 'send') {
       transport.on('produce', ({ kind, rtpParameters, appData }, done, fail) => {
-        void ask('produce', {
-          transportId: transport.id,
-          kind,
-          rtpParameters,
-          source: (appData as { source?: SfuSource }).source,
-        }).then((res) => {
-          if (!res || sendTransport !== transport || transport.closed)
-            return fail(new Error('produce failed'));
+        let reason = 'disconnected';
+        void ask(
+          'produce',
+          {
+            transportId: transport.id,
+            kind,
+            rtpParameters,
+            source: (appData as { source?: SfuSource }).source,
+          },
+          (error) => (reason = error),
+        ).then((res) => {
+          if (sendTransport !== transport || transport.closed)
+            return fail(new SignalingError('closed', 'recover'));
+          if (!res) return fail(signalingFailure(reason));
           if (res.demand) publisher.setDemand(res.demand);
           done({ id: res.id });
         });
@@ -184,6 +216,33 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     });
 
     return transport;
+  }
+
+  function closeTransport(transport: Transport) {
+    void ask('close-transport', { transportId: transport.id });
+    transport.close();
+  }
+
+  // Делаем пару доступной только целиком. Если приём не создался,
+  // закрываем уже выделенную отправку на обеих сторонах той же сессии.
+  async function openPair() {
+    const session = sock;
+    const send = await openTransport('send');
+    if (!send) throw new Error('no send transport');
+    let recv: Transport | null = null;
+    try {
+      if (session !== sock) return;
+      recv = await openTransport('recv');
+      if (!recv) throw new Error('no recv transport');
+      if (session !== sock) return;
+      sendTransport = send;
+      recvTransport = recv;
+    } finally {
+      if (session !== sock) {
+        send.close();
+        recv?.close();
+      } else if (!recv) closeTransport(send);
+    }
   }
 
   /**
@@ -208,20 +267,13 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
       device = createDevice();
       await device.load({ routerRtpCapabilities: payload.routerRtpCapabilities });
       if (stale()) return;
-      // Транспорт, открытый уже для мёртвой сессии, закрываем сами: ссылку на
-      // него не получит никто, и разобрать его потом будет нечем.
-      const send = await openTransport('send');
-      if (stale()) return void send?.close();
-      sendTransport = send;
-      const recv = await openTransport('recv');
-      if (stale()) return void recv?.close();
-      recvTransport = recv;
-      if (!sendTransport || !recvTransport) throw new Error('no transports');
+      await openPair();
+      if (stale()) return;
       // Микрофон не уехал — считаем это несостоявшимся входом, как и мёртвый
       // транспорт. Раньше такой заход молча заканчивался «подключено» и
       // полной тишиной.
       const published = await publisher.publishLocal();
-      if (stale()) return;
+      if (stale() || ladder.gaveUp()) return;
       if (!published) throw new Error('mic not published');
       // Вход состоялся ЗДЕСЬ: транспорты стоят, своё медиа уехало — нас уже
       // слышно. Подписки на чужие дорожки идут следом и в счёт входа не идут:
@@ -297,19 +349,21 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
    * с точки зрения витрины никто никуда не уходил.
    */
   async function rebuildTransports() {
-    rebuilding = true;
+    const session = sock;
+    if (!session || rebuilding === session) return;
+    rebuilding = session;
     try {
-      await rebuildNow();
+      await rebuildNow(session);
+    } catch (err) {
+      if (session !== sock) return;
+      host.diag('sfu rebuild failed', String(err));
+      ladder.giveUp('lost');
     } finally {
-      rebuilding = false;
+      if (rebuilding === session) rebuilding = null;
     }
   }
 
-  async function rebuildNow() {
-    // Та же сверка с сессией, что и во входе (см. `onWelcome`): ступень идёт
-    // через несколько ожиданий, и разобрать звонок за это время успевают.
-    const session = sock;
-    const stale = () => sock !== session;
+  async function rebuildNow(session: Socket) {
     const wanted = [
       ...subscriber.entries().map((entry) => ({
         peerId: entry.peerId,
@@ -328,32 +382,12 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
     sendTransport = null;
     recvTransport = null;
     for (const { peerId, info } of wanted) subscriber.queue(peerId, info);
-    for (const transport of old) {
-      if (!transport) continue;
-      // Сервер о закрытии транспорта иначе не узнает: он висел бы до дисконнекта,
-      // а остальные продолжали бы слушать наши мёртвые дорожки.
-      void ask('close-transport', { transportId: transport.id });
-      transport.close();
-    }
-    const send = await openTransport('send');
-    if (stale()) return void send?.close();
-    sendTransport = send;
-    const recv = await openTransport('recv');
-    if (stale()) return void recv?.close();
-    recvTransport = recv;
-    if (!sendTransport || !recvTransport) return; // не вышло — дожмёт сторож
-    // Микрофон не уехал — на пересборке это значит ровно то же, что и на входе
-    // (см. `onWelcome`): транспорты стоят, палочки зелёные, а нас не слышно, и
-    // человек узнаёт об этом от собеседника через минуту разговора в пустоту.
-    // Раньше ответ `publishLocal` здесь выбрасывался, и ступень 2 кончалась
-    // молчаливым успехом. Считаем это потерей — дирижёр переподключит заново.
+    for (const transport of old) if (transport) closeTransport(transport);
+    await openPair();
+    if (session !== sock) return;
     const published = await publisher.publishLocal();
-    if (stale()) return;
-    if (!published) {
-      host.diag('sfu rebuild failed', 'mic not published');
-      ladder.giveUp('lost');
-      return;
-    }
+    if (session !== sock) return;
+    if (!published) throw new Error('mic not published');
     await subscriber.drainPending();
   }
 
@@ -368,25 +402,43 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
    * чужое добираем по снимку комнаты (на что уже подписаны — пропустится).
    */
   async function resync() {
-    if (rebuilding || !ladder.isUp() || ladder.gaveUp()) return;
+    if (rebuilding === sock || !ladder.isUp() || ladder.gaveUp()) return;
     const session = sock;
     const transport = sendTransport;
     const stale = () => sock !== session || transport !== sendTransport;
     await publisher.publishLocal();
     if (stale()) return;
+    const before = subscriber.screenOffers();
     const res = await ask('snapshot', {});
     if (!res || stale()) return;
-    res.demand?.forEach(publisher.setDemand);
-    queuePeers(res.peers);
+    publisher.reconcileDemand(res.demand ?? []);
+    // Закрываем только пропавшие id из начала сверки. Если за время
+    // запроса пришла новая публикация, старый снимок её не подменит.
+    const now = subscriber.screenOffers();
+    const ids = new Set(res.peers.flatMap((peer) => peer.producers.map((p) => p.id)));
+    for (const offers of before.values()) {
+      for (const id of Object.values(offers)) if (id && !ids.has(id)) subscriber.producerClosed(id);
+    }
+    queuePeers(
+      res.peers,
+      (peerId, { source }) =>
+        (source !== 'screen' && source !== 'screen-audio') ||
+        before.get(peerId)?.[source] === now.get(peerId)?.[source],
+    );
     await subscriber.drainPending();
   }
 
   // Применяем список целиком до первого await. Тогда событие, пришедшее
   // во время подписки на микрофон, может отменить ещё не начатую подписку.
-  function queuePeers(peers: WelcomePayload['peers']) {
+  function queuePeers(
+    peers: WelcomePayload['peers'],
+    accept: (peerId: string, producer: SfuProducerInfo) => boolean = () => true,
+  ) {
     for (const peer of peers) {
       if (subscriber.nameOf(peer.peerId) === undefined) subscriber.addPeer(peer.peerId, peer.name);
-      for (const producer of peer.producers) subscriber.queue(peer.peerId, producer);
+      for (const producer of peer.producers) {
+        if (accept(peer.peerId, producer)) subscriber.queue(peer.peerId, producer);
+      }
     }
   }
 
@@ -489,6 +541,7 @@ export function createSfuTransport(host: TransportHost): VoiceTransport {
         // пропущенные за обрыв события socket.io уже доиграл.
         if (s.recovered) {
           ladder.signalingBack();
+          subscriber.retryClosures();
           void resync();
           return;
         }

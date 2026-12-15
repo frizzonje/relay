@@ -10,8 +10,9 @@ interface Publication {
   producer: Producer;
   revision: number;
   timer?: ReturnType<typeof setTimeout>;
-  pausing: boolean;
-  idle: boolean;
+  target: boolean;
+  active: boolean;
+  writing: boolean;
 }
 
 /** Пауза отправителя не меняет ни track.enabled, ни локальное превью. */
@@ -25,25 +26,35 @@ export function createScreenDemand(
   // Если движок не умеет вернуть active, на этом захвате больше не рискуем.
   const unsupported = new WeakSet<MediaStreamTrack>();
 
-  async function apply(state: Publication, active: boolean) {
+  // У публикации только одна запись в полёте. Пока движок отвечает,
+  // новые ревизии обновляют цель, и после записи сверяемся с ней заново.
+  async function reconcile(state: Publication) {
+    if (state.writing) return;
     const { producer, source } = state;
     const sender = producer.rtpSender;
-    const track = producer.track;
-    if (!sender || !track || producer.closed || unsupported.has(track)) return;
-    if (!active) state.pausing = true;
-    const error = await setSenderParameters(sender, (p) => {
-      for (const encoding of p.encodings) encoding.active = active;
-    });
-    if (live.get(producer.id) !== state || producer.closed) return;
-    if (!active) state.pausing = false;
-    if (!error) {
-      state.idle = !active;
-      return;
-    }
-    diag('screen demand', `${source} active=${active} ${error}`);
-    if (active && state.idle && !unsupported.has(track)) {
-      unsupported.add(track);
-      recover(source, track);
+    if (!sender) return;
+    state.writing = true;
+    try {
+      while (state.target !== state.active) {
+        const track = producer.track;
+        if (!track || producer.closed || unsupported.has(track)) return;
+        const active = state.target;
+        const error = await setSenderParameters(sender, (p) => {
+          for (const encoding of p.encodings) encoding.active = active;
+        });
+        if (live.get(producer.id) !== state || producer.closed) return;
+        if (error) {
+          diag('screen demand', `${source} active=${active} ${error}`);
+          if (active && state.target) {
+            unsupported.add(track);
+            recover(source, track);
+          }
+          return;
+        }
+        state.active = active;
+      }
+    } finally {
+      state.writing = false;
     }
   }
 
@@ -59,11 +70,12 @@ export function createScreenDemand(
     if (revision <= state.revision) return;
     state.revision = revision;
     clearTimeout(state.timer);
-    if (needed) {
-      if (state.pausing || state.idle) void apply(state, true);
-    } else {
-      state.timer = setTimeout(() => void apply(state, false), 1500);
-    }
+    const apply = () => {
+      state.target = needed;
+      void reconcile(state);
+    };
+    if (needed) apply();
+    else state.timer = setTimeout(apply, 1500);
   }
 
   function drop(id: string) {
@@ -75,7 +87,14 @@ export function createScreenDemand(
   return {
     setDemand,
     attach(source: Source, producer: Producer) {
-      live.set(producer.id, { source, producer, revision: -1, pausing: false, idle: false });
+      live.set(producer.id, {
+        source,
+        producer,
+        revision: -1,
+        target: true,
+        active: true,
+        writing: false,
+      });
       const value = early.get(producer.id);
       if (value) setDemand(value);
       early.delete(producer.id);
@@ -83,7 +102,7 @@ export function createScreenDemand(
     idle: () =>
       live.size > 0 &&
       [...live.values()].some((p) => p.source === 'screen') &&
-      [...live.values()].every((p) => p.idle),
+      [...live.values()].every((p) => !p.active),
     drop,
     settled() {
       if (!publishing()) early.clear();

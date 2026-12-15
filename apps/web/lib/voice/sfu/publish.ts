@@ -17,6 +17,7 @@ import {
   CAM_ENCODINGS,
   MIC_CODEC_OPTIONS,
   SCREEN_AUDIO_CODEC_OPTIONS,
+  SignalingError,
   type Ask,
 } from './protocol';
 
@@ -79,6 +80,7 @@ export interface PublishDeps {
 
 export interface Publisher {
   setDemand(value: SfuScreenDemand): void;
+  reconcileDemand(snapshot: SfuScreenDemand[]): void;
   screenIdle(): boolean;
   /** Отправить всё, что есть: микрофон, звук демонстрации, видео. */
   publishLocal(): Promise<boolean>;
@@ -162,7 +164,10 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       await pending.run;
       if (ticket.epoch !== epoch || ticket.life !== (lives.get(source) ?? 0)) return false;
     }
-    const run = produceNow(source, track, ticket);
+    const run = produceNow(source, track, ticket).catch((err) => {
+      if (err instanceof SignalingError) return false;
+      throw err;
+    });
     inflight.set(source, { track, run });
     try {
       return await run;
@@ -299,6 +304,11 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       host.diag('sfu produce', `${source} ${producer.rtpParameters.codecs[0]?.mimeType ?? '?'}`);
       return true;
     } catch (err) {
+      if (err instanceof SignalingError) {
+        host.diag('sfu signaling failed', `${source} ${err.message}`);
+        if (isScreen && err.action === 'reject' && current()) host.screenFailed(track);
+        throw err;
+      }
       // Молчать здесь нельзя: не уехавший микрофон — это «я в канале, меня не
       // слышно», ровно та тишина, которую разбирают перезаходами. В нативной
       // оболочке консоли нет вовсе, так что веху обязан увидеть сервер.
@@ -393,6 +403,13 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
   return {
     async publishLocal() {
+      // Быстрый реконнект может опередить отказ старого transport.produce.
+      // Дожидаемся его до сверки, иначе повтор присоединится к сорванной попытке.
+      if (inflight.size) {
+        const generation = epoch;
+        await Promise.all([...inflight.values()].map(({ run }) => run));
+        if (generation !== epoch) return false;
+      }
       const stream = host.localStream();
       const screenAudio = host.screenAudioTrack();
       const mic = stream?.getAudioTracks().find((t) => t !== screenAudio) ?? null;
@@ -408,6 +425,22 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     },
 
     setDemand: demand.setDemand,
+    reconcileDemand(snapshot) {
+      // Сервер мог принять produce, ответ на который потерян. Если показ
+      // уже остановлен, замещающей публикации не будет. Во время новой
+      // публикации id ещё неизвестен, до ack сохраняем ранний спрос.
+      const publishing = inflight.has('screen') || inflight.has('screen-audio');
+      for (const value of snapshot) {
+        const { producerId } = value;
+        if (
+          publishing ||
+          producers.get('screen')?.id === producerId ||
+          producers.get('screen-audio')?.id === producerId
+        )
+          demand.setDemand(value);
+        else void ask('close-producer', { producerId });
+      }
+    },
     screenIdle: demand.idle,
     syncVideo,
     retuneScreen,
@@ -461,6 +494,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
         telemetry.tx(report);
         return sampler.read(report);
       } catch {
+        if (producers.get('screen') === producer) sampler.reset();
         return null; // закрылся между тиками
       }
     },

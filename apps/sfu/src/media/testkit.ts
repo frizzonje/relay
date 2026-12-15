@@ -324,7 +324,10 @@ export class FakeIo {
 
   /** Рассылка от имени сервера (`server.to(room)`); room может быть и id сокета. */
   to(room: string) {
-    return { emit: (event: string, data?: unknown) => this.deliver(room, event, data) };
+    const target = (except?: string) => ({
+      emit: (event: string, data?: unknown) => this.deliver(room, event, data, except),
+    });
+    return { ...target(), except: target };
   }
 
   addToRoom(room: string, id: string): void {

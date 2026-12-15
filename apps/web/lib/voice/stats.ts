@@ -218,8 +218,8 @@ export interface SendVideo {
   width: number;
   height: number;
   fps: number | null;
-  /** Байты всех слоёв накопленным итогом — для кбит/с за интервал. */
-  bytesSent: number;
+  /** Суммарная скорость слоёв за интервал, если известна база сравнения. */
+  kbps: number | null;
   codec: string | null;
   /** Признак энергоэффективности (`powerEfficientEncoder`); null — движок не говорит. */
   hardware: boolean | null;
@@ -233,15 +233,18 @@ export interface SendVideo {
  */
 export function createSendSampler() {
   let previous = new Map<string, LayerCounters>();
+  let lastAt: number | undefined;
   return {
-    read(report: RTCStatsReport) {
+    read(report: RTCStatsReport, now = Date.now()) {
       const next = new Map<string, LayerCounters>();
-      const send = readSendVideo(report, previous, next);
+      const send = readSendVideo(report, previous, next, lastAt == null ? 0 : now - lastAt);
+      lastAt = now;
       previous = next;
       return send;
     },
     reset() {
       previous.clear();
+      lastAt = undefined;
     },
   };
 }
@@ -250,18 +253,24 @@ function readSendVideo(
   report: RTCStatsReport,
   previous: Map<string, LayerCounters>,
   next: Map<string, LayerCounters>,
+  interval: number,
 ): SendVideo | null {
   let top: StatsRecord | null = null;
-  let bytesSent = 0;
+  let delta: number | null = 0;
   let limit: UplinkStatus = 'ok';
   report.forEach((raw, id) => {
     const r = raw as StatsRecord;
     if (r.type !== 'outbound-rtp' || (r.kind ?? r.mediaType) !== 'video') return;
-    bytesSent += r.bytesSent ?? 0;
     limit = worseUplink(limit, limitReason(r.qualityLimitationReason));
     const key = layerKey(r, id);
+    const before = previous.get(key);
     next.set(key, r);
-    if (!r.frameHeight || !sendingLayer(r, previous.get(key))) return;
+    // Даже у замершего слоя обновляем базу. Суммируем только прирост
+    // одного и того же SSRC, иначе новый слой принесёт всю историю.
+    const bytes = before?.bytesSent;
+    if (r.bytesSent == null || bytes == null || r.bytesSent < bytes) delta = null;
+    else if (delta !== null) delta += r.bytesSent - bytes;
+    if (!r.frameHeight || !sendingLayer(r, before)) return;
     if (!top || r.frameHeight > (top.frameHeight ?? 0)) top = r;
   });
   const best = top as StatsRecord | null;
@@ -273,7 +282,7 @@ function readSendVideo(
     width: best.frameWidth ?? 0,
     height: best.frameHeight ?? 0,
     fps: best.framesPerSecond != null ? Math.round(best.framesPerSecond) : null,
-    bytesSent,
+    kbps: delta === null ? null : kbps(delta, 0, interval),
     codec: mime ? (mime.split('/')[1]?.toUpperCase() ?? null) : null,
     hardware: typeof best.powerEfficientEncoder === 'boolean' ? best.powerEfficientEncoder : null,
     limit,
