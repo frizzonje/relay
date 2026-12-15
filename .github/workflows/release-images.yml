@@ -230,7 +230,7 @@ jobs:
   # Без готового воркера mediasoup компилирует C++ из исходников, что под
   # QEMU занимает часы. Собираем и запускаем каждую платформу на родном CPU.
   # В GHCR пока отправляем только по digest, без тега версии. После всех
-  # проверок publish-sfu объединит ровно те образы, которые здесь запускались.
+  # проверок publish объединит ровно те образы, которые здесь запускались.
   sfu-smoke:
     name: sfu image boots (${{ matrix.arch }})
     needs: meta
@@ -323,12 +323,15 @@ jobs:
           node-version: 22
       - run: pnpm audit --prod --audit-level=high
 
-  # Тег версии появляется только после всех проверок. Перевод :latest
-  # отложен до успешной публикации всех трёх служб.
-  publish-sfu:
-    name: publish SFU manifest
+  # Версионные теги выдаём только после сборки всех шести образов.
+  # Если одна архитектура не собралась, ни один сервис не получит новый тег.
+  publish:
+    name: publish manifest (${{ matrix.app }})
     runs-on: ubuntu-latest
-    needs: [meta, gate, e2e, sfu-smoke, shell, audit]
+    needs: [meta, build, sfu-smoke]
+    strategy:
+      matrix:
+        app: [api, web, sfu]
     steps:
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -338,33 +341,46 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: sfu-*-digest
+          pattern: ${{ matrix.app }}-*-digest
           path: digests
       - name: Publish and inspect both architectures
         env:
+          APP: ${{ matrix.app }}
+          IMAGE: ghcr.io/frizzonje/relay-${{ matrix.app }}
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          amd64=$(cat digests/sfu-amd64-digest/digest.txt)
-          arm64=$(cat digests/sfu-arm64-digest/digest.txt)
-          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
-          docker buildx imagetools create --tag "$SFU_IMAGE:$VERSION" "$SFU_IMAGE@$amd64" "$SFU_IMAGE@$arm64"
-          docker buildx imagetools inspect --raw "$SFU_IMAGE:$VERSION" | jq -e \
+          amd64=$(cat "digests/$APP-amd64-digest/digest.txt")
+          arm64=$(cat "digests/$APP-arm64-digest/digest.txt")
+          if [[ ! "$amd64" =~ ^sha256:[0-9a-f]{64}$ || ! "$arm64" =~ ^sha256:[0-9a-f]{64}$ || "$amd64" == "$arm64" ]]; then
+            echo "::error::Expected two distinct image digests for $APP"
+            exit 1
+          fi
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | jq -e \
             '([.manifests[].platform | select(.os=="linux") | .architecture] | sort) == ["amd64","arm64"]'
 
+  # Как и SFU, каждую платформу собираем на родном CPU. Под QEMU установка
+  # зависимостей на arm64 зависала после SIGILL и блокировала весь релиз.
   build:
-    name: build · push (${{ matrix.app }})
-    runs-on: ubuntu-latest
+    name: build · push (${{ matrix.app }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     needs: [meta, gate, e2e, sfu-smoke, shell, audit]
     strategy:
+      fail-fast: false
       matrix:
+        app: [api, web]
+        arch: [amd64, arm64]
         include:
-          - app: api
-            image: ghcr.io/frizzonje/relay-api
-          - app: web
-            image: ghcr.io/frizzonje/relay-web
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@v3
 
@@ -375,20 +391,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: apps/${{ matrix.app }}/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ matrix.image }}:${{ needs.meta.outputs.version }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/frizzonje/relay-${{ matrix.app }},push-by-digest=true,name-canonical=true,push=true
           # Тот же номер, что в теге образа: About сверяет его с версией
           # клиента, и разойтись они не должны из-за способа сборки.
           build-args: |
             RELAY_VERSION=${{ needs.meta.outputs.version }}
-          cache-from: type=gha,scope=${{ matrix.app }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+          cache-from: type=gha,scope=${{ matrix.app }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}-${{ matrix.arch }}
+      - name: Record image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          printf '%s\n' "$DIGEST" > digest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-${{ matrix.arch }}-digest
+          path: digest.txt
+          if-no-files-found: error
+          overwrite: true
 
   # За `:latest` идут все живые инсталляции, так что это не украшение тега, а
   # решение «перевести всех на этот образ» — и принимается оно одним шагом на
@@ -400,7 +429,7 @@ jobs:
   promote:
     name: move :latest
     runs-on: ubuntu-latest
-    needs: [meta, build, publish-sfu]
+    needs: [meta, publish]
     if: needs.meta.outputs.latest == 'true'
     steps:
       - name: Log in to GHCR
