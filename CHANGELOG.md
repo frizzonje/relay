@@ -5,13 +5,27 @@ it: every entry says what changes on your machine and for the people using it.
 Releases before 1.0.0 are on the [releases page](https://github.com/frizzonje/relay/releases) —
 reconstructing notes for them after the fact would be invention, not history.
 
-## Unreleased
+## 2.4.0 — 2026-12-23
+
+If you run the optional SFU, **update the SFU before the web client**.
+With an older SFU, a screen share can get stuck waiting for its first frame.
+No database or configuration changes are required.
 
 - **Voice leveling** softens sudden loud voices in calls and voice channels.
   Each speaker is processed separately on the listener’s device. Screen share
   audio and your outgoing microphone stay unchanged. Leveling is on by default.
   You can turn it off in **Audio and video**, even during a call. If the browser
   cannot run the effect, voices still play through the usual volume controls.
+- **Screen sharing in one-to-one calls** now uses your selected quality
+  profile within the server's limits. The 720p and 4 Mbps per viewer limits
+  still apply to group calls that use peer-to-peer connections.
+- **Lower upload use when nobody is watching.** In SFU rooms, Relay pauses
+  encoding of screen video and shared audio when each has no viewers.
+  Your preview and microphone stay on.
+- **More reliable playback.** Fixed a case where watching a screen after a
+  voice-only conversation never showed a picture. If playback fails, you
+  can retry from the tile without leaving the call. The sender's bitrate
+  display now counts only active video layers.
 
 ## 2.3.0 — 2026-12-13
 
