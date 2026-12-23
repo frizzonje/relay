@@ -1,3 +1,4 @@
+import { fakeScreenAndSpy, received, sentLayers } from '../fixtures/screen';
 import { expect, type Page } from '@playwright/test';
 import {
   connected,
@@ -12,7 +13,7 @@ import {
 } from '../fixtures/stand';
 
 /**
- * Трансляция экрана через медиасервер — docs/plans/old/screen-share.md.
+ * Трансляция экрана — docs/plans/screen-share-quality.md.
  *
  * Что здесь проверяется по-настоящему, а не на словах: стример отдаёт два слоя
  * simulcast (запасной 720p и полный кадр); к зрителю поток не идёт, пока он
@@ -37,80 +38,6 @@ test.use({
   },
 });
 
-/**
- * До кода приложения: соединения страницы — в window.__pcs, а экран —
- * анимированный canvas. Функция уезжает в браузер целиком, поэтому всё внутри.
- */
-function fakeScreenAndSpy() {
-  const Native = window.RTCPeerConnection;
-  const pcs: RTCPeerConnection[] = [];
-  (window as unknown as { __pcs: RTCPeerConnection[] }).__pcs = pcs;
-  window.RTCPeerConnection = class extends Native {
-    constructor(...args: ConstructorParameters<typeof RTCPeerConnection>) {
-      super(...args);
-      pcs.push(this);
-    }
-  } as typeof RTCPeerConnection;
-
-  navigator.mediaDevices.getDisplayMedia = async () => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 2560;
-    canvas.height = 1440;
-    const ctx = canvas.getContext('2d')!;
-    let n = 0;
-    // Мелкий текст по всему кадру и бегущая плашка: кодировщику есть что
-    // кодировать, и каждый кадр отличается от прошлого.
-    setInterval(() => {
-      n += 1;
-      ctx.fillStyle = '#1b1d22';
-      ctx.fillRect(0, 0, 2560, 1440);
-      ctx.fillStyle = '#d8dce4';
-      ctx.font = '22px monospace';
-      for (let row = 0; row < 52; row++) {
-        ctx.fillText(`${row} relay screen share 1440p ${n} `.repeat(6), 8, 28 + row * 27);
-      }
-      ctx.fillStyle = '#ff5a5f';
-      ctx.fillRect((n * 17) % 2400, 600, 160, 160);
-    }, 1000 / 60);
-    return canvas.captureStream(60);
-  };
-}
-
-/** Своё исходящее видео: высоты кадров по слоям simulcast. */
-function sentLayers(page: Page) {
-  return page.evaluate(async () => {
-    const pcs = (window as unknown as { __pcs: RTCPeerConnection[] }).__pcs;
-    const heights: Record<string, number> = {};
-    for (const pc of pcs) {
-      if (pc.connectionState !== 'connected') continue;
-      (await pc.getStats()).forEach((r) => {
-        if (r.type === 'outbound-rtp' && r.kind === 'video' && r.frameHeight) {
-          heights[r.rid ?? '-'] = r.frameHeight;
-        }
-      });
-    }
-    return heights;
-  });
-}
-
-/** Входящее видео: высота кадра и сколько кадров принято (всё вместе). */
-function received(page: Page) {
-  return page.evaluate(async () => {
-    const pcs = (window as unknown as { __pcs: RTCPeerConnection[] }).__pcs;
-    let height = 0;
-    let frames = 0;
-    for (const pc of pcs) {
-      if (pc.connectionState !== 'connected') continue;
-      (await pc.getStats()).forEach((r) => {
-        if (r.type !== 'inbound-rtp' || r.kind !== 'video') return;
-        frames += r.framesDecoded ?? 0;
-        if (r.frameHeight && r.framesDecoded) height = Math.max(height, r.frameHeight);
-      });
-    }
-    return { height, frames };
-  });
-}
-
 /** Байты, принятые всеми соединениями страницы, — то, что реально идёт по сети. */
 function bytesIn(page: Page) {
   return page.evaluate(async () => {
@@ -130,6 +57,94 @@ async function flow(page: Page, ms: number) {
   const before = await bytesIn(page);
   await page.waitForTimeout(ms);
   return (await bytesIn(page)) - before;
+}
+
+// У Chromium в bytesSent попадают пакеты и после выключения кодировок.
+// Считаем размер видеокадров до упаковки в RTP. В стендовом Chromium 140
+// доступен createEncodedStreams. Пропускаем кадры без изменения и хранения.
+async function countEncodedBytes(page: Page) {
+  await page.evaluate(() => {
+    const spy = window as unknown as { __videoBytes: number };
+    spy.__videoBytes = 0;
+    const Native = window.RTCPeerConnection;
+    type Endpoint = {
+      createEncodedStreams(): { readable: ReadableStream; writable: WritableStream };
+    };
+    function forward(endpoint: RTCRtpSender | RTCRtpReceiver, count: boolean) {
+      const { readable, writable } = (endpoint as unknown as Endpoint).createEncodedStreams();
+      const stream = count
+        ? readable.pipeThrough(
+            new TransformStream({
+              transform(frame, controller) {
+                spy.__videoBytes += frame.data.byteLength;
+                controller.enqueue(frame);
+              },
+            }),
+          )
+        : readable;
+      void stream.pipeTo(writable);
+    }
+    window.RTCPeerConnection = class extends Native {
+      constructor(config?: RTCConfiguration) {
+        super({ ...config, encodedInsertableStreams: true } as RTCConfiguration);
+        this.addEventListener('track', ({ receiver }) => forward(receiver, false));
+      }
+      addTransceiver(track: MediaStreamTrack | string, init?: RTCRtpTransceiverInit) {
+        const tx = super.addTransceiver(track, init);
+        if (tx.sender.track) forward(tx.sender, tx.sender.track.kind === 'video');
+        return tx;
+      }
+    } as typeof RTCPeerConnection;
+  });
+}
+
+async function expectIdle(page: Page) {
+  await expect(page.getByText('Nobody watching', { exact: true })).toBeVisible({ timeout: 20_000 });
+  const counters = () =>
+    page.evaluate(async () => {
+      const spy = window as unknown as { __pcs: RTCPeerConnection[]; __videoBytes: number };
+      let mic = 0;
+      let rtpBytes = 0;
+      const layers: Record<string, { encoded: number; sent: number; active: boolean }> = {};
+      for (const pc of spy.__pcs) {
+        if (pc.connectionState !== 'connected') continue;
+        const stats = await pc.getStats();
+        stats.forEach((r) => {
+          if (r.type !== 'outbound-rtp') return;
+          // У canvas нет звука. Весь исходящий звук принадлежит микрофону.
+          if (r.kind === 'audio') mic += r.bytesSent;
+          if (r.kind === 'video') {
+            rtpBytes += r.bytesSent;
+            layers[r.rid ?? r.ssrc] = {
+              encoded: r.framesEncoded,
+              sent: r.framesSent,
+              active: r.active,
+            };
+          }
+        });
+      }
+      return { mic, layers, bytes: spy.__videoBytes, rtpBytes };
+    });
+  const before = await counters();
+  expect(Object.keys(before.layers)).toHaveLength(2);
+  for (const layer of Object.values(before.layers))
+    expect(layer).toEqual({ encoded: expect.any(Number), sent: expect.any(Number), active: false });
+  await page.waitForTimeout(3000);
+  const after = await counters();
+  expect(after.layers).toEqual(before.layers);
+  expect(after.bytes).toBe(before.bytes);
+  expect(after.mic).toBeGreaterThan(before.mic);
+  console.log(
+    'idle 3s',
+    after.layers,
+    'encoded bytes delta',
+    after.bytes - before.bytes,
+    'RTP delta',
+    after.rtpBytes - before.rtpBytes,
+    'mic delta',
+    after.mic - before.mic,
+  );
+  return after.bytes;
 }
 
 test('трансляция: два слоя, поток только по «Смотреть», зрителю — полный кадр', async ({
@@ -155,26 +170,13 @@ test('трансляция: два слоя, поток только по «См
   await createServer(anya, home, unique('текстовый'));
   await createVoiceChannel(anya, room, 'sfu');
   await openServer(boris, home);
+  await countEncodedBytes(anya);
   await joinVoice(anya, room, her);
   await joinVoice(boris, room, him);
   await connected(anya);
   await connected(boris);
 
   await anya.getByRole('button', { name: 'Share the screen' }).click();
-
-  // Стример: два слоя, нижний ~720p, верхний крупнее, плашка с фактом.
-  await expect
-    .poll(async () => Object.keys(await sentLayers(anya)).length, { timeout: 30_000 })
-    .toBe(2);
-  await expect(anya.getByText(/\d+p · \d+ fps · [\d.]+ Mbit\/s · VP8/)).toBeVisible({
-    timeout: 20_000,
-  });
-  // Имена слоям раздаёт mediasoup-client (r0, r1), так что — по высоте.
-  const sent = await sentLayers(anya);
-  console.log('слои стримера:', sent);
-  const [low, high] = Object.values(sent).sort((a, b) => a - b);
-  expect(low).toBeLessThanOrEqual(720);
-  expect(high).toBeGreaterThan(low);
 
   // Зритель: предложение посмотреть, а потока нет.
   const watch = boris.getByRole('button', { name: 'Watch', exact: true });
@@ -184,8 +186,32 @@ test('трансляция: два слоя, поток только по «См
 
   // «Смотреть» — сразу полный кадр, прямо в плитке. Медиасервер начинает с
   // осторожной оценки канала и может первые секунды отдать запасной слой.
+  const firstIdle = await expectIdle(anya);
   await watch.click();
+  // Стример: два слоя, нижний ~720p, верхний крупнее, плашка с фактом.
+  await expect
+    .poll(async () => Object.keys((await sentLayers(anya)).heights).length, { timeout: 30_000 })
+    .toBe(2);
+  const badge = anya.getByRole('img', { name: /Sending .*\d+p · \d+ fps · [\d.]+ Mbit\/s/ });
+  await expect(badge).toBeVisible({ timeout: 20_000 });
+  await badge.focus();
+  await expect(anya.getByRole('tooltip').filter({ hasText: /Sending .*?(VP8|H264)/i })).toHaveCSS(
+    'opacity',
+    '1',
+  );
+  // Имена слоям раздаёт mediasoup-client (r0, r1), так что — по высоте.
+  const sent = await sentLayers(anya);
+  console.log('слои стримера:', sent);
+  const [low, high] = Object.values(sent.heights).sort((a, b) => a - b);
+  expect(sent.codecs).toEqual([expect.stringMatching(/^video\/(VP8|H264)$/i)]);
+  expect(low).toBeLessThanOrEqual(720);
+  expect(high).toBeGreaterThan(low);
+
   await expect.poll(async () => (await received(boris)).height, { timeout: 30_000 }).toBe(high);
+  // Декодирование ещё не означает, что зритель увидел кадр под обложкой.
+  await expect(tile(boris, her).locator('video')).toBeVisible();
+  await expect(tile(boris, her).getByText('Connecting to the stream')).toHaveCount(0);
+  await expect(tile(boris, her).getByRole('button', { name: 'Stop watching' })).toBeAttached();
 
   // Развернул на сцену и свернул обратно — кадр тот же. Ждём, а не смотрим
   // мгновенно: программный VP8 в контейнере временами душит верхний слой до
@@ -211,6 +237,35 @@ test('трансляция: два слоя, поток только по «См
   console.log('байт за 3 с: смотрит', watchingFlow, '— перестал', idleFlow);
   expect((await received(boris)).frames).toBeLessThanOrEqual(stopped);
   expect(idleFlow).toBeLessThan(watchingFlow / 4);
+  expect(await expectIdle(anya)).toBeGreaterThan(firstIdle);
+  await watch.click();
+  await expect
+    .poll(async () => (await received(boris)).frames, { timeout: 30000 })
+    .toBeGreaterThan(stopped);
+  expect(await anya.evaluate(() => (window as unknown as { __captures: number }).__captures)).toBe(
+    1,
+  );
+
+  const third = unique('Вера');
+  const vera = await person(browser, third, {
+    permissions: ['microphone'],
+    initScript: fakeScreenAndSpy,
+  });
+  await openServer(vera, home);
+  await joinVoice(vera, room, third);
+  await connected(vera);
+  await vera.getByRole('button', { name: 'Watch', exact: true }).click();
+  await expect
+    .poll(async () => (await received(vera)).frames, { timeout: 30000 })
+    .toBeGreaterThan(0);
+  await tile(boris, her).hover();
+  await boris.getByRole('button', { name: 'Stop watching' }).click();
+  await expect(watch).toBeVisible();
+  await vera.waitForTimeout(3000);
+  const whileAlone = await received(vera);
+  await expect
+    .poll(async () => (await received(vera)).frames, { timeout: 20000 })
+    .toBeGreaterThan(whileAlone.frames);
 });
 
 /**
@@ -243,7 +298,11 @@ test('прямой канал: трансляция закрыта, пока з�
   await connected(boris);
 
   await anya.getByRole('button', { name: 'Share the screen' }).click();
-  await expect(anya.getByText(/nobody watching/)).toBeVisible({ timeout: 20_000 });
+  await expect(anya.getByText('Nobody watching')).toBeVisible({ timeout: 20_000 });
+  await expect(anya.getByRole('button', { name: 'Picture', exact: true })).toHaveAttribute(
+    'title',
+    /720p/,
+  );
 
   const watch = boris.getByRole('button', { name: 'Watch', exact: true });
   await expect(watch).toBeVisible({ timeout: 20_000 });
@@ -256,10 +315,20 @@ test('прямой канал: трансляция закрыта, пока з�
     .toBeGreaterThan(0);
   // Захват 2560×1440, потолок прямого канала — 720 строк.
   await expect.poll(async () => (await received(boris)).height, { timeout: 30_000 }).toBe(720);
-  await expect(anya.getByText(/720p · \d+ fps · [\d.]+ Mbit\/s/)).toBeVisible({ timeout: 20_000 });
+  await expect(
+    anya.getByRole('img', { name: /Sending .*720p · \d+ fps · [\d.]+ Mbit\/s/ }),
+  ).toBeVisible({ timeout: 20_000 });
 
   await tile(boris, her).hover();
   await boris.getByRole('button', { name: 'Stop watching' }).click();
   await expect(watch).toBeVisible({ timeout: 10_000 });
-  await expect(anya.getByText(/nobody watching/)).toBeVisible({ timeout: 20_000 });
+  await expect(anya.getByText('Nobody watching')).toBeVisible({ timeout: 20_000 });
+
+  // Рабочая область Full HD при масштабе 200%. Переключатель режима
+  // раньше сжимал кнопку выхода до 18 px и выталкивал её за край панели.
+  await anya.setViewportSize({ width: 960, height: 540 });
+  const leave = anya.getByRole('button', { name: 'Disconnect', exact: true });
+  await expect(leave).toBeInViewport({ ratio: 1 });
+  await expect.poll(async () => (await leave.boundingBox())?.width).toBeGreaterThanOrEqual(36);
+  await leave.click({ trial: true });
 });

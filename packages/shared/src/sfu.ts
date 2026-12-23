@@ -58,6 +58,13 @@ export interface SfuConsumerLayers {
   temporalLayer: number | null;
 }
 
+/** Только владельцу screen или screen-audio. Ревизии считаются отдельно для каждой дорожки. */
+export interface SfuScreenDemand {
+  producerId: string;
+  needed: boolean;
+  revision: number;
+}
+
 /** Ответ на запрос: либо полезная нагрузка, либо причина отказа. */
 export type SfuAck<T = object> = ({ ok: true } & T) | { ok: false; error: string };
 
@@ -85,10 +92,10 @@ export interface SfuRequests<M extends SfuMedia = SfuMedia> {
       rtpParameters: M['rtpParameters'];
       source: SfuSource | undefined;
     },
-    { id: string },
+    { id: string; demand?: SfuScreenDemand },
   ];
   'close-producer': [{ producerId: string }, NoReply];
-  snapshot: [NoBody, { peers: SfuPeerSnapshot[] }];
+  snapshot: [NoBody, { peers: SfuPeerSnapshot[]; demand?: SfuScreenDemand[] }];
   consume: [
     { transportId: string; producerId: string; rtpCapabilities?: M['rtpCapabilities'] },
     { consumer: SfuConsumer<M> },
@@ -116,5 +123,6 @@ export interface SfuEvents<M extends SfuMedia = SfuMedia> {
   'new-producer': { peerId: string; producer: SfuProducerInfo };
   'producer-closed': { peerId: string; producerId: string };
   'consumer-layers': SfuConsumerLayers;
+  'screen-demand': SfuScreenDemand;
   'sfu-error': { error: string };
 }

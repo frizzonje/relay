@@ -7,9 +7,10 @@
 // думая, шарить весь экран со звуком — relay в захвате будет молчать.
 //
 // Rust ↔ web общаются только событиями Tauri (права remote-UI — core:event):
-//   • web → Rust: `screen-audio-start` / `screen-audio-stop`;
-//   • Rust → web: `screen-audio-format` ({ sampleRate }) один раз при старте,
-//     затем `screen-audio-frame` (base64 от i16 LE, моно) ~50 раз/с (кадры 20 мс).
+//   • web → Rust: `screen-audio-start` ({ channels: 2 }) / `screen-audio-stop`;
+//   • Rust → web: `screen-audio-format` ({ sampleRate, channels }) при старте,
+//     затем `screen-audio-frame` (base64 от i16 LE) раз в 20 мс.
+// Без явного подтверждения стерео читаем моно для старых оболочек.
 //
 // PCM попадает в AudioWorklet (public/screen-audio-worklet.js), а тот играет его
 // в MediaStreamAudioDestinationNode — его дорожку и отдаём в WebRTC-микс.
@@ -23,6 +24,7 @@ import { shellBridge } from '@/lib/shell-bridge';
 
 /** Форма события оболочки: payload и больше ничего. */
 type ShellEvent<T> = { payload: T };
+type ScreenAudioFormat = { sampleRate: number; channels?: number };
 /** Что возвращает `listen`: функция, снимающая подписку. */
 type UnlistenFn = () => void;
 
@@ -74,9 +76,15 @@ let session = 0;
 let abandonStart: (() => void) | null = null;
 
 /** base64(i16 LE) → Float32Array в диапазоне [-1, 1]. */
-function decodeFrame(b64: string): Float32Array {
-  const bin = atob(b64);
+function decodeFrame(b64: string, channels: number): Float32Array | null {
+  let bin: string;
+  try {
+    bin = atob(b64);
+  } catch {
+    return null;
+  }
   const bytes = bin.length;
+  if (!bytes || bytes % (channels * 2) !== 0) return null;
   const out = new Float32Array(bytes >> 1);
   for (let i = 0, j = 0; i + 1 < bytes; i += 2, j++) {
     // little-endian int16
@@ -98,12 +106,16 @@ function decodeFrame(b64: string): Float32Array {
 export async function startNativeScreenAudio(): Promise<MediaStreamTrack | null> {
   const t = shellBridge();
   if (!t) return null;
-  await stopNativeScreenAudio(); // не копим два сеанса
+  const stopping = stopNativeScreenAudio();
   const mine = session;
+  await stopping;
+  if (mine !== session) return null;
 
   return new Promise<MediaStreamTrack | null>((resolve) => {
     let settled = false;
+    let requested = false;
     let building = false;
+    let channels = 1;
     const finish = (track: MediaStreamTrack | null) => {
       if (settled) return;
       settled = true;
@@ -120,15 +132,23 @@ export async function startNativeScreenAudio(): Promise<MediaStreamTrack | null>
     // Формат приходит один раз — по нему строим граф под точную частоту
     // дискретизации. Строим в свои переменные и отдаём модулю, только если
     // сеанс всё ещё наш: пока шла сборка, его могли остановить.
-    const onFormat = async (e: ShellEvent<{ sampleRate: number }>) => {
-      if (building || mine !== session) return; // граф уже собирается
+    const onFormat = async (e: ShellEvent<ScreenAudioFormat>) => {
+      if (!requested || building || mine !== session) return;
       building = true;
       const sampleRate = e.payload?.sampleRate || 48000;
+      channels = e.payload?.channels === 2 ? 2 : 1;
       let built: AudioContext | null = null;
       try {
         built = new AudioContext({ sampleRate });
-        await built.audioWorklet.addModule('/screen-audio-worklet.js');
-        const worklet = new AudioWorkletNode(built, 'screen-audio-processor');
+        await built.audioWorklet.addModule('/screen-audio-worklet.js?v=2');
+        if (mine !== session) {
+          void built.close().catch(() => {});
+          return;
+        }
+        const worklet = new AudioWorkletNode(built, 'screen-audio-processor', {
+          outputChannelCount: [2],
+          processorOptions: { channels },
+        });
         const out = built.createMediaStreamDestination();
         worklet.connect(out);
         if (built.state === 'suspended') await built.resume();
@@ -150,8 +170,9 @@ export async function startNativeScreenAudio(): Promise<MediaStreamTrack | null>
     };
 
     const onFrame = (e: ShellEvent<string>) => {
-      if (!node || typeof e.payload !== 'string') return;
-      const pcm = decodeFrame(e.payload);
+      if (mine !== session || !node || typeof e.payload !== 'string') return;
+      const pcm = decodeFrame(e.payload, channels);
+      if (!pcm) return;
       // Транзитом отдаём буфер воркеру (transferable — без копии).
       node.port.postMessage(pcm, [pcm.buffer]);
     };
@@ -161,13 +182,19 @@ export async function startNativeScreenAudio(): Promise<MediaStreamTrack | null>
       if (mine === session) unlisten.push(u);
       else u();
     };
-    void t
-      .listen<{ sampleRate: number }>('screen-audio-format', (e) => void onFormat(e))
-      .then(keep);
-    void t.listen<string>('screen-audio-frame', onFrame).then(keep);
-
-    // Просим Rust начать захват.
-    void t.emit('screen-audio-start');
+    // Оболочка сообщает формат только один раз. Подписки должны уже работать.
+    void Promise.all([
+      t.listen<ScreenAudioFormat>('screen-audio-format', (e) => void onFormat(e)).then(keep),
+      t.listen<string>('screen-audio-frame', onFrame).then(keep),
+    ])
+      .then(() => {
+        if (mine !== session) return;
+        requested = true;
+        return t.emit('screen-audio-start', { channels: 2 });
+      })
+      .catch(() => {
+        if (mine === session) void stopNativeScreenAudio();
+      });
 
     // Нет формата за 4 с — считаем, что нативный путь недоступен, идём без звука.
     startTimer = setTimeout(() => {
@@ -197,7 +224,7 @@ export async function stopNativeScreenAudio(): Promise<void> {
     }
   }
   unlisten = [];
-  if (t) void t.emit('screen-audio-stop');
+  if (t) void t.emit('screen-audio-stop').catch(() => {});
   // Ссылки снимаем ДО ожидания закрытия: за это время начинается следующий
   // сеанс, и обнулять потом значило бы стереть уже его граф.
   const [oldCtx, oldNode, oldDest] = [ctx, node, dest];

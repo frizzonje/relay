@@ -55,9 +55,10 @@ export interface VoiceTile {
   /**
    * Трансляция собеседника: `offered` — он показывает экран, а мы не смотрим
    * (поток к нам не идёт, на плитке кнопка «Смотреть»); `watching` — смотрим.
+   * В SFU ждём подтверждения (starting), отказ можно повторить (unsupported, failed).
    * Нет поля — трансляции нет. Так и через медиасервер, и в прямом канале.
    */
-  watch?: 'offered' | 'watching';
+  watch?: 'offered' | 'starting' | 'watching' | 'unsupported' | 'failed';
   /** Своя плитка трансляции: что реально уходит (в прямом канале — сумма по зрителям). */
   send?: TileSend;
   /**
@@ -89,7 +90,7 @@ export interface TileSend {
   /** Исходящий битрейт трансляции (все слои), кбит/с; null — нет базы. */
   kbps: number | null;
   codec: string | null;
-  /** Кодирует видеокарта; null — движок не говорит. */
+  /** Признак энергоэффективности кодировщика (powerEfficientEncoder). Устройство неизвестно. */
   hardware: boolean | null;
   /** Что режет трансляцию прямо сейчас. */
   limit: UplinkStatus;

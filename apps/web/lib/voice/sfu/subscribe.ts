@@ -3,6 +3,7 @@
 import type { SfuProducerInfo, SfuSource } from '@relay/shared';
 import type { Consumer, Device, Transport } from 'mediasoup-client/types';
 import { tx } from '@/lib/i18n';
+import type { VoiceTile } from '@/stores/voice';
 import type { TransportHost } from '../types';
 import {
   AUDIO_SLOT,
@@ -42,7 +43,11 @@ export interface SubscribeDeps {
   linked(): boolean;
 }
 
+type ScreenOffers = Map<string, Partial<Record<'screen' | 'screen-audio', string>>>;
+
 export interface Subscriber {
+  /** Объявления до начала сверки, включая ещё не выбранные зрителем. */
+  screenOffers(): ScreenOffers;
   /**
    * Подписаться на дорожку — если она нам нужна. Трансляцию (экран и её звук)
    * берём, только когда зритель нажал «Смотреть»; до того лишь запоминаем, что
@@ -55,6 +60,10 @@ export interface Subscriber {
   unwatch(peerId: string): void;
   /** Подписаться на всё, что объявилось, пока транспорт ещё не стоял. */
   drainPending(): Promise<void>;
+  /** Дослать неподтверждённые закрытия после восстановления того же сокета. */
+  retryClosures(): void;
+  /** Сначала принять весь снимок без ожидания сети. Закрытие отменит и ожидающую подписку. */
+  queue(peerId: string, info: SfuProducerInfo): void;
   /** Перестать слушать дорожку. Сама дорожка у собеседника может и жить дальше. */
   dropConsumer(producerId: string): void;
   /** Собеседник появился: плитка, имя, надпись. Дорожки приедут следом. */
@@ -107,46 +116,37 @@ export function createSubscriber({
   // Чужие дорожки, объявленные раньше, чем у нас встал приёмный транспорт.
   // Подписаться на них в тот момент нельзя, а забыть — значит остаться без
   // звука до конца звонка (см. ниже).
-  const pending: { peerId: string; info: SfuProducerInfo }[] = [];
-  // Подписки, которые уже идут. Одна и та же дорожка приезжает к нам разными
-  // путями почти разом — `new-producer`, снимок комнаты, очередь, — а запись в
-  // `consumers` появляется только после двух ожиданий, и проверка по ней
-  // пропускает обе: сервер послушно отдаёт копию. По дорожке — чья она и
-  // жетон попытки.
-  const consuming = new Map<string, { peerId: string; info: SfuProducerInfo; attempt: object }>();
-  // Попытки, чья дорожка кончилась, пока они шли: собеседник закрыл её или
-  // ушёл, приём разобрали. Среди живых подписки ещё нет — закрывать было
-  // нечего, — и доехавшая попытка обязана закрыться сама, а не лечь туда
-  // мёртвой (замёрзший кадр на плитке). Жетон, а не id дорожки: после
-  // пересборки приёма та же дорожка подписывается заново, и новую попытку
-  // старый приговор задевать не должен.
-  const abandoned = new WeakSet<object>();
-  function abandon(match: (producerId: string, peerId: string) => boolean): void {
-    for (const [producerId, { peerId, attempt }] of consuming) {
-      if (match(producerId, peerId)) abandoned.add(attempt);
-    }
-  }
+  type Subscription = { peerId: string; info: SfuProducerInfo };
+  const pending = new Map<string, Subscription>();
+  // Объект попытки служит жетоном. Отмена сразу освобождает id для повтора.
+  const consuming = new Map<string, Subscription>();
+  // Идентификатор consumer уникален для попытки. Повтор не затронет новый просмотр.
+  const closing = new Set<string>();
   // Высота плитки трансляции на экране зрителя в пикселях устройства — по
   // собеседнику; и что мы уже попросили у сервера для каждой подписки экрана.
   const viewPx = new Map<string, number>();
   const screenAsked = new Map<string, { layer: number | null; paused: boolean }>();
-  // Трансляции, которые идут в комнате, — объявленные, смотрим мы их или нет:
-  // по собеседнику, по producerId. По ним «Смотреть» знает, на что подписаться,
-  // а «Перестать смотреть» — что снова предложить.
-  const streams = new Map<string, Map<string, SfuProducerInfo>>();
-  // Чьи трансляции смотрим. Выбор держится, пока собеседник в канале: показ
-  // перезапустился (сменил окно, моргнула сеть и дорожку заменили) — зритель
-  // остаётся зрителем, и нажимать «Смотреть» второй раз ему не нужно.
-  const watching = new Set<string>();
+  // Выбор зрителя переживает перепубликацию, ошибка — только свой producer.
+  type Stream = {
+    screen?: SfuProducerInfo;
+    'screen-audio'?: SfuProducerInfo;
+    state: NonNullable<VoiceTile['watch']>;
+  };
+  const streams = new Map<string, Stream>();
 
-  function isStream(source: SfuSource): boolean {
-    return source === 'screen' || source === 'screen-audio';
+  function selected(stream: Stream) {
+    return stream.state === 'starting' || stream.state === 'watching';
   }
 
-  /** Сказать плитке, что с трансляцией собеседника: есть ли она и смотрим ли. */
-  function sayWatch(peerId: string) {
-    if (!streams.get(peerId)?.size) host.setTileWatch(peerId, null);
-    else host.setTileWatch(peerId, watching.has(peerId) ? 'watching' : 'offered');
+  function sayWatch(peerId: string, stream: Stream) {
+    host.setTileWatch(peerId, stream.screen || stream['screen-audio'] ? stream.state : null);
+  }
+
+  function waitForResume(peerId: string) {
+    const stream = streams.get(peerId);
+    if (stream?.state !== 'watching') return;
+    stream.state = 'starting';
+    sayWatch(peerId, stream);
   }
 
   function tracksOf(peerId: string, kind: 'audio' | 'video'): MediaStreamTrack[] {
@@ -229,7 +229,7 @@ export function createSubscriber({
     screenAsked.set(consumer.id, asked);
     if (viewPx.get(peerId) === 0) {
       if (!asked.paused) {
-        asked.paused = true;
+        screenAsked.set(consumer.id, { ...asked, paused: true });
         void ask('pause', { consumerId: consumer.id });
       }
       return false;
@@ -248,7 +248,7 @@ export function createSubscriber({
   function applyLayers(peerId: string, consumer: Consumer) {
     if (consumer.kind !== 'video') return;
     if (consumers.get(consumer.producerId)?.source === 'screen') {
-      if (applyScreenView(peerId, consumer)) void ask('resume', { consumerId: consumer.id });
+      if (applyScreenView(peerId, consumer)) void resumeConsumer(consumer, 'screen', peerId);
       return;
     }
     const spatialLayer = !focusedId || focusedId === peerId ? TOP_SPATIAL_LAYER : 0;
@@ -273,14 +273,34 @@ export function createSubscriber({
   // подключён — только теперь просим пустить пакеты. Не дошло — дорожка так и
   // останется на паузе навсегда, и это неотличимо от «прислали чёрный кадр».
   async function resumeConsumer(consumer: Consumer, source: SfuSource, peerId: string) {
-    if (!(await ask('resume', { consumerId: consumer.id }))) {
+    if (source === 'screen') waitForResume(peerId);
+    const view = screenAsked.get(consumer.id);
+    let reason: string | undefined;
+    const ok = await ask('resume', { consumerId: consumer.id }, (error) => (reason = error));
+    // Пока ждали, могли смениться просмотр, транспорт или видимость этой же плитки.
+    if (
+      consumers.get(consumer.producerId)?.consumer !== consumer ||
+      screenAsked.get(consumer.id) !== view
+    )
+      return;
+    if (!ok) {
       host.diag('sfu resume failed', `${source} from ${peerId}`);
+      if (source === 'screen') failScreen(peerId, reason);
+      if (source === 'screen-audio') release(consumer.producerId);
+      return;
     }
+    const stream = streams.get(peerId);
+    if (source !== 'screen' || stream?.screen?.id !== consumer.producerId) return;
+    stream.state = 'watching';
+    sayWatch(peerId, stream);
+    const audio = stream['screen-audio'];
+    if (audio) await subscribe(peerId, audio);
   }
 
   function dropConsumer(producerId: string) {
     const entry = consumers.get(producerId);
     if (!entry) return;
+    if (entry.source === 'screen') waitForResume(entry.peerId);
     consumers.delete(producerId);
     gotLayer.delete(entry.consumer.id);
     screenAsked.delete(entry.consumer.id);
@@ -296,6 +316,14 @@ export function createSubscriber({
     }
   }
 
+  async function closeRemote(consumerId: string) {
+    closing.add(consumerId);
+    const ok = await ask('close-consumer', { consumerId }, (reason) => {
+      if (reason === 'no-consumer') closing.delete(consumerId);
+    });
+    if (ok) closing.delete(consumerId);
+  }
+
   /**
    * Перестать слушать дорожку по своей воле — и сказать об этом серверу.
    * `dropConsumer` закрывает подписку только у нас: когда дорожку закрыл сам
@@ -303,154 +331,213 @@ export function createSubscriber({
    * нет — и слал бы поток дальше, в транспорт, где его никто не принимает.
    */
   function release(producerId: string) {
+    pending.delete(producerId);
+    consuming.delete(producerId);
     const entry = consumers.get(producerId);
     if (!entry) return;
-    void ask('close-consumer', { consumerId: entry.consumer.id });
+    void closeRemote(entry.consumer.id);
     dropConsumer(producerId);
+  }
+
+  function stopStream(peerId: string, stream: Stream, state: Stream['state']) {
+    stream.state = state;
+    if (stream.screen) release(stream.screen.id);
+    if (stream['screen-audio']) release(stream['screen-audio'].id);
+    sayWatch(peerId, stream);
+  }
+
+  function failScreen(peerId: string, reason?: string) {
+    const stream = streams.get(peerId);
+    if (stream) stopStream(peerId, stream, reason === 'cannot-consume' ? 'unsupported' : 'failed');
+  }
+
+  async function subscribe(peerId: string, info: SfuProducerInfo) {
+    // На один producer — один consumer. Иначе `drainPending` подписался бы
+    // второй раз на то, что уже слушаем, и сервер послушно отдал бы копию.
+    if (consumers.has(info.id) || consuming.has(info.id)) return;
+    const transport = recvTransport();
+    const dev = device();
+    if (!transport || !dev) {
+      // Собеседник объявил дорожку раньше, чем мы успели построить приёмный
+      // транспорт, — а он строится двумя запросами к серверу, так что окно
+      // это открыто на каждом входе и на каждой пересборке. Кто вошёл в
+      // канал вторым, в своём `welcome` видел первого ЕЩЁ БЕЗ дорожек, и
+      // единственное сообщение о них — то самое, которое мы сейчас держим в
+      // руках. Потерять его значит не услышать человека до конца звонка;
+      // раньше оно молча терялось.
+      pending.set(info.id, { peerId, info });
+      host.diag('sfu consume deferred', `${info.source} from ${peerId}`);
+      return;
+    }
+    pending.delete(info.id);
+    const attempt = { peerId, info };
+    consuming.set(info.id, attempt);
+    const current = () =>
+      consuming.get(info.id) === attempt && transport === recvTransport() && !transport.closed;
+    let reason: string | undefined;
+    let c: ConsumerPayload | undefined;
+    let consumer: Consumer;
+    try {
+      const res = await ask(
+        'consume',
+        {
+          transportId: transport.id,
+          producerId: info.id,
+          rtpCapabilities: dev.recvRtpCapabilities,
+        },
+        (error) => (reason = error),
+      );
+      if (!res) {
+        // Отказ в подписке — это «его дорожка есть, но у меня её нет», а на
+        // десктоп-оболочке консоли никто не видит. Веху обязан увидеть сервер.
+        if (!current()) return;
+        host.diag('sfu consume denied', `${info.source} ${info.kind}`);
+        if (info.source === 'screen') failScreen(peerId, reason);
+        return;
+      }
+      c = res.consumer;
+      if (!current()) {
+        if (transport === recvTransport()) void closeRemote(c.id);
+        return;
+      }
+      consumer = await transport.consume({
+        id: c.id,
+        producerId: c.producerId,
+        kind: c.kind,
+        rtpParameters: c.rtpParameters,
+      });
+      if (!current()) {
+        if (transport === recvTransport()) void closeRemote(c.id);
+        consumer.close();
+        return;
+      }
+    } catch {
+      if (c && transport === recvTransport()) void closeRemote(c.id);
+      if (!current()) return;
+      host.diag('sfu consume failed', `${info.source} ${info.kind}`);
+      if (info.source === 'screen') failScreen(peerId);
+      return;
+    } finally {
+      if (consuming.get(info.id) === attempt) consuming.delete(info.id);
+    }
+    consumers.set(c.producerId, { producerId: c.producerId, consumer, peerId, source: c.source });
+    // Единственное доказательство, что пакеты реально пошли: дорожка consumer'а
+    // рождается `muted` и снимает мут первым же дошедшим RTP. Без этой вехи
+    // «подписался, но чёрный экран» и «подписался, и ничего не прислали» с
+    // сервера выглядят одинаково.
+    if (c.kind === 'video') reportRtp(consumer.track, c.source, peerId);
+
+    syncTileVideo(peerId);
+
+    // Трансляцию, плитку которой зритель сейчас не видит, с паузы не
+    // отпускаем вовсе: отпустит её `setView`, когда плитка покажется.
+    if (c.kind === 'video' && c.source === 'screen') {
+      if (applyScreenView(peerId, consumer)) await resumeConsumer(consumer, c.source, peerId);
+      return;
+    }
+
+    if (c.kind === 'audio') {
+      // Звук — в тот же микшер, что и в mesh: громкость по собеседнику, VAD,
+      // разделение «голос / звук демонстрации». Само видео на плитке заглушено.
+      host.attachRemoteAudio(
+        peerId,
+        consumer.track,
+        AUDIO_SLOT[c.source] ?? '9',
+        audioOf(peerId),
+        c.source === 'mic' ? 'voice' : 'screen',
+      );
+    } else {
+      applyLayers(peerId, consumer);
+    }
+
+    await resumeConsumer(consumer, c.source, peerId);
+  }
+
+  function wanted(peerId: string, info: SfuProducerInfo) {
+    const source = info.source;
+    if (source === 'screen' || source === 'screen-audio') {
+      const stream: Stream = streams.get(peerId) ?? { state: 'offered' };
+      streams.set(peerId, stream);
+      const previous = stream[source];
+      if (previous?.id !== info.id) {
+        if (previous) {
+          release(previous.id);
+          if (source === 'screen' && stream['screen-audio']) release(stream['screen-audio'].id);
+        }
+        stream[source] = info;
+        if (source === 'screen') stream.state = selected(stream) ? 'starting' : 'offered';
+      }
+      sayWatch(peerId, stream);
+      if (!selected(stream)) return false;
+      // Из снимка или new-producer звук может приехать между consume и resume
+      // экрана. Его запустит только подтверждённая подписка на видео.
+      if (source === 'screen-audio' && stream.state === 'starting') return false;
+    }
+    return true;
   }
 
   return {
     async consume(peerId, info) {
-      if (isStream(info.source)) {
-        let known = streams.get(peerId);
-        if (!known) streams.set(peerId, (known = new Map()));
-        known.set(info.id, info);
-        sayWatch(peerId);
-        // Не смотрим — поток к нам не идёт вовсе: медиасервер не тратит на нас
-        // канал, а мы — декодер. Ради этого кнопка и есть.
-        if (!watching.has(peerId)) return;
-      }
-      // На один producer — один consumer. Иначе `drainPending` подписался бы
-      // второй раз на то, что уже слушаем, и сервер послушно отдал бы копию.
-      if (consumers.has(info.id) || consuming.has(info.id)) return;
-      const transport = recvTransport();
-      const dev = device();
-      if (!transport || !dev) {
-        // Собеседник объявил дорожку раньше, чем мы успели построить приёмный
-        // транспорт, — а он строится двумя запросами к серверу, так что окно
-        // это открыто на каждом входе и на каждой пересборке. Кто вошёл в
-        // канал вторым, в своём `welcome` видел первого ЕЩЁ БЕЗ дорожек, и
-        // единственное сообщение о них — то самое, которое мы сейчас держим в
-        // руках. Потерять его значит не услышать человека до конца звонка;
-        // раньше оно молча терялось.
-        pending.push({ peerId, info });
-        host.diag('sfu consume deferred', `${info.source} from ${peerId}`);
-        return;
-      }
-      const attempt = {};
-      consuming.set(info.id, { peerId, info, attempt });
-      let c: ConsumerPayload;
-      let consumer: Consumer;
-      try {
-        const res = await ask('consume', {
-          transportId: transport.id,
-          producerId: info.id,
-          rtpCapabilities: dev.rtpCapabilities,
+      if (wanted(peerId, info)) await subscribe(peerId, info);
+    },
+
+    queue(peerId, info) {
+      if (wanted(peerId, info) && !consumers.has(info.id) && !consuming.has(info.id))
+        pending.set(info.id, { peerId, info });
+    },
+
+    screenOffers() {
+      const offers: ScreenOffers = new Map();
+      for (const [peerId, stream] of streams) {
+        offers.set(peerId, {
+          screen: stream.screen?.id,
+          'screen-audio': stream['screen-audio']?.id,
         });
-        if (!res) {
-          // Отказ в подписке — это «его дорожка есть, но у меня её нет», а на
-          // десктоп-оболочке консоли никто не видит. Веху обязан увидеть сервер.
-          host.diag('sfu consume denied', `${info.source} ${info.kind}`);
-          return;
-        }
-        c = res.consumer;
-        consumer = await transport.consume({
-          id: c.id,
-          producerId: c.producerId,
-          kind: c.kind,
-          rtpParameters: c.rtpParameters,
-        });
-      } catch (err) {
-        console.error('[sfu] consume failed:', err);
-        host.diag('sfu consume failed', `${info.source} ${String((err as Error)?.message ?? err)}`);
-        return;
-      } finally {
-        if (consuming.get(info.id)?.attempt === attempt) consuming.delete(info.id);
       }
-      if (abandoned.has(attempt)) {
-        // Сервер свою половину уже закрыл сам: дорожки или собеседника нет,
-        // либо этот приём им разобран.
-        consumer.close();
-        return;
-      }
-      // Пока подписка шла, зритель успел нажать «Перестать смотреть»: снимать
-      // ему было ещё нечего, и поток иначе пошёл бы к тому, кто от него отказался.
-      if (isStream(c.source) && !watching.has(peerId)) {
-        void ask('close-consumer', { consumerId: consumer.id });
-        consumer.close();
-        return;
-      }
-      consumers.set(c.producerId, { producerId: c.producerId, consumer, peerId, source: c.source });
-      // Единственное доказательство, что пакеты реально пошли: дорожка consumer'а
-      // рождается `muted` и снимает мут первым же дошедшим RTP. Без этой вехи
-      // «подписался, но чёрный экран» и «подписался, и ничего не прислали» с
-      // сервера выглядят одинаково.
-      if (c.kind === 'video') reportRtp(consumer.track, c.source, peerId);
+      return offers;
+    },
 
-      syncTileVideo(peerId);
-
-      // Трансляцию, плитку которой зритель сейчас не видит, с паузы не
-      // отпускаем вовсе: отпустит её `setView`, когда плитка покажется.
-      if (c.kind === 'video' && c.source === 'screen') {
-        if (applyScreenView(peerId, consumer)) await resumeConsumer(consumer, c.source, peerId);
-        return;
-      }
-
-      if (c.kind === 'audio') {
-        // Звук — в тот же микшер, что и в mesh: громкость по собеседнику, VAD,
-        // разделение «голос / звук демонстрации». Само видео на плитке заглушено.
-        host.attachRemoteAudio(
-          peerId,
-          consumer.track,
-          AUDIO_SLOT[c.source] ?? '9',
-          audioOf(peerId),
-          c.source === 'mic' ? 'voice' : 'screen',
-        );
-      } else {
-        applyLayers(peerId, consumer);
-      }
-
-      await resumeConsumer(consumer, c.source, peerId);
+    retryClosures() {
+      for (const id of closing) void closeRemote(id);
     },
 
     async drainPending() {
-      const queued = pending.splice(0);
-      for (const { peerId, info } of queued) await this.consume(peerId, info);
+      for (const [id, attempt] of [...pending]) {
+        if (pending.get(id) === attempt) await subscribe(attempt.peerId, attempt.info);
+      }
     },
 
     dropConsumer,
 
     producerClosed(producerId) {
-      abandon((id) => id === producerId);
-      for (const [peerId, known] of streams) {
-        if (!known.delete(producerId)) continue;
-        if (!known.size) streams.delete(peerId);
-        sayWatch(peerId);
-      }
+      pending.delete(producerId);
+      consuming.delete(producerId);
       dropConsumer(producerId);
+      for (const [peerId, stream] of streams) {
+        if (stream.screen?.id === producerId) {
+          delete stream.screen;
+          if (stream['screen-audio']) release(stream['screen-audio'].id);
+          stream.state = selected(stream) ? 'starting' : 'offered';
+        } else if (stream['screen-audio']?.id === producerId) {
+          delete stream['screen-audio'];
+        } else continue;
+        sayWatch(peerId, stream);
+      }
     },
 
     async watch(peerId) {
-      if (watching.has(peerId)) return;
-      watching.add(peerId);
-      sayWatch(peerId);
-      // Экран вперёд звука: картинка — то, ради чего нажимали.
-      const known = [...(streams.get(peerId)?.values() ?? [])].sort(
-        (a, b) => Number(a.source !== 'screen') - Number(b.source !== 'screen'),
-      );
-      for (const info of known) await this.consume(peerId, info);
+      const stream = streams.get(peerId);
+      if (!stream || selected(stream)) return;
+      const info = stream.screen ?? stream['screen-audio'];
+      if (!info) return;
+      stream.state = stream.screen ? 'starting' : 'watching';
+      sayWatch(peerId, stream);
+      await subscribe(peerId, info);
     },
 
     unwatch(peerId) {
-      if (!watching.delete(peerId)) return;
-      for (const entry of [...consumers.values()]) {
-        if (entry.peerId === peerId && isStream(entry.source)) release(entry.producerId);
-      }
-      // Подписка, ещё ждущая транспорта, тоже больше не нужна.
-      for (let i = pending.length - 1; i >= 0; i--) {
-        if (pending[i].peerId === peerId && isStream(pending[i].info.source)) pending.splice(i, 1);
-      }
-      sayWatch(peerId);
+      const stream = streams.get(peerId);
+      if (stream && selected(stream)) stopStream(peerId, stream, 'offered');
     },
 
     addPeer(peerId, name) {
@@ -461,7 +548,9 @@ export function createSubscriber({
     },
 
     dropPeer(peerId) {
-      abandon((_, owner) => owner === peerId);
+      for (const requests of [pending, consuming]) {
+        for (const [id, attempt] of requests) if (attempt.peerId === peerId) requests.delete(id);
+      }
       for (const entry of [...consumers.values()]) {
         if (entry.peerId === peerId) dropConsumer(entry.producerId);
       }
@@ -469,7 +558,6 @@ export function createSubscriber({
       shownVideo.delete(peerId);
       viewPx.delete(peerId);
       streams.delete(peerId);
-      watching.delete(peerId);
       host.removeTile(peerId);
     },
 
@@ -510,18 +598,17 @@ export function createSubscriber({
     sayTileState,
 
     detachInFlight() {
-      const again = [...consuming.values()].map(({ peerId, info }) => ({ peerId, info }));
-      abandon(() => true);
+      closing.clear();
+      const again = [...consuming.values()];
       consuming.clear();
       return again;
     },
 
     clear() {
-      pending.length = 0;
-      abandon(() => true);
+      closing.clear();
+      pending.clear();
       consuming.clear();
       streams.clear();
-      watching.clear();
       viewPx.clear();
       screenAsked.clear();
       consumers.forEach((e) => e.consumer.close());

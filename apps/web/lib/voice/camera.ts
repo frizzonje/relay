@@ -54,7 +54,7 @@ export interface CameraSurroundings {
    * Каким транспортом идёт звонок. От него зависит потолок трансляции: прямые
    * соединения шлют каждому свой поток, и 1440p там не по карману.
    */
-  transport(): 'mesh' | 'sfu';
+  transport(): 'mesh' | 'sfu' | 'call';
   /** Витрина и собеседники: у нас включилось/выключилось видео. */
   syncStore(): void;
   announce(): void;
@@ -93,6 +93,8 @@ let screenSetups: Record<ScreenMode, ScreenSetup> = { ...DEFAULT_SETUP };
  * горела бы до перезагрузки. Флаг один на оба источника — слот у них общий.
  */
 let starting = false;
+// До добавления в localStream у захвата должен быть владелец и на время запуска WASAPI.
+let pendingDisplay: MediaStream | null = null;
 
 /**
  * Жизнь видео-слота: выход из звонка (`teardownVideo`) начинает новую. Захват,
@@ -495,29 +497,32 @@ async function startScreen() {
     notifyScreenPicker(false);
   }
 
-  // Нативный захват без голосов relay. Может вернуть null (нативный путь
-  // недоступен) — тогда демонстрация просто без звука, это лучше эхо-петли.
-  // Ждём его до того, как что-либо занять: пока он поднимается, слот всё ещё
-  // свободен для «вышли из звонка».
-  let nativeTrack: MediaStreamTrack | null = null;
-  try {
-    if (nativeAudio && !outlived(life)) nativeTrack = await startNativeScreenAudio();
-  } finally {
-    starting = false;
-  }
-  if (outlived(life)) {
+  const video = display.getVideoTracks()[0];
+  if (!video || video.readyState === 'ended' || outlived(life)) {
     stopAll(display);
-    if (nativeTrack) {
-      nativeTrack.stop();
-      void stopNativeScreenAudio();
-    }
+    starting = false;
     return;
   }
 
-  // Экран реально получен — только теперь освобождаем видео-слот от камеры
-  if (camOn) stopCamera();
+  let nativeTrack: MediaStreamTrack | null = null;
+  pendingDisplay = display;
+  video.onended = cancelPendingDisplay;
+  try {
+    if (nativeAudio) nativeTrack = await startNativeScreenAudio();
+  } finally {
+    starting = false;
+    video.onended = null;
+  }
+  // Система могла завершить показ до прихода события ended.
+  if (pendingDisplay !== display || video.readyState !== 'live' || outlived(life)) {
+    nativeTrack?.stop();
+    cancelPendingDisplay();
+    return;
+  }
+  pendingDisplay = null;
 
-  screenTrack = display.getVideoTracks()[0];
+  if (camOn) stopCamera();
+  screenTrack = video;
   screenTrack.contentHint = screenContentHint(screenMode);
   reportCapture(screenTrack);
 
@@ -565,10 +570,10 @@ async function startScreen() {
   around.stream()!.addTrack(screenTrack);
   if (screenAudioTrack) around.stream()!.addTrack(screenAudioTrack);
   screenOn = true;
-  around.publish('screen');
-
-  // местную плитку не зеркалим и показываем целиком (см. .tile.local.screen)
+  // Публикация может синхронно отклонить неподдерживаемый кодек.
   setTileScreen('local', true);
+  around.publish('screen');
+  if (!screenTrack) return;
 
   // Второй раз — когда пошли кадры: размер исходника движки узнают только
   // с первым кадром (WebKit до него сверяет `max` с заглушкой 640×480), а
@@ -580,32 +585,49 @@ async function startScreen() {
   }, SCREEN_SETTLE_MS);
 }
 
-function stopScreen() {
-  if (screenTrack) {
-    screenTrack.onended = null;
-    screenTrack.stop();
-    around.stream()?.removeTrack(screenTrack);
-    screenTrack = null;
-  }
-  if (screenAudioTrack) {
-    screenAudioTrack.stop();
-    around.stream()?.removeTrack(screenAudioTrack);
-    screenAudioTrack = null;
-  }
-  // Нативный захват (Windows) остановить отдельно: track.stop() глушит только
-  // web-часть графа, а не WASAPI-поток в оболочке. Вне Tauri — no-op.
+export function screenFailed(track: MediaStreamTrack) {
+  if (!screenOn || screenTrack !== track) return;
+  stopScreen();
+  around.announce();
+  around.syncStore();
+  toast.error(msg('voice.toast.screenPublishFailed'));
+}
+
+function cancelPendingDisplay() {
+  if (!pendingDisplay) return;
+  const display = pendingDisplay;
+  pendingDisplay = null;
+  stopAll(display);
   void stopNativeScreenAudio();
-  around.unpublish('screen');
+}
+
+function releaseScreen() {
+  cancelPendingDisplay();
+  if (!screenTrack && !screenAudioTrack) return;
+  if (screenTrack) screenTrack.onended = null;
+  for (const track of [screenTrack, screenAudioTrack]) {
+    if (!track) continue;
+    track.stop();
+    around.stream()?.removeTrack(track);
+  }
+  screenTrack = null;
+  screenAudioTrack = null;
   screenOn = false;
+  // track.stop() глушит только web-часть графа, а не поток WASAPI.
+  void stopNativeScreenAudio();
+}
+
+function stopScreen() {
+  releaseScreen();
+  around.unpublish('screen');
   setTileScreen('local', false);
 }
 
 /**
  * Полный выход из эфира: отпускаем видео-слот.
  *
- * Сами дорожки уже остановлены вместе с потоком (их гасит дирижёр), здесь —
- * снять обработчики `onended` и забыть, что мы что-то показывали. Обработчик,
- * переживший выход, дёрнул бы `stopScreen` в уже разобранном звонке.
+ * Остановка localStream не затрагивает нативный захват и дорожки,
+ * ещё не добавленные в поток. Освобождаем их без команд транспорту.
  */
 export function teardownVideo(): void {
   slotLife += 1;
@@ -613,11 +635,6 @@ export function teardownVideo(): void {
     camTrack.onended = null;
     camTrack = null;
   }
-  if (screenTrack) {
-    screenTrack.onended = null;
-    screenTrack = null;
-  }
-  screenAudioTrack = null;
-  screenOn = false;
+  releaseScreen();
   camOn = false;
 }

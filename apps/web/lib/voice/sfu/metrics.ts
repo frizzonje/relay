@@ -3,7 +3,7 @@
 import type { Transport } from 'mediasoup-client/types';
 import type { TransportHost } from '../types';
 import { gradeQuality, pingGrade, SILENCE_MS } from '../quality';
-import { createScreenSendMeter } from '../screen-send';
+import { reportScreenSend } from '../screen-send';
 import { createScreenTelemetry } from '../screen-telemetry';
 import {
   netDelta,
@@ -40,6 +40,7 @@ export interface MetricsDeps {
   uplink(): Promise<UplinkStatus>;
   /** Что уходит с трансляции экрана — тоже у публикации. */
   screenSend(): Promise<SendVideo | null>;
+  screenIdle(): boolean;
   /** Развалилась ли связь с сервером. */
   broken(): boolean;
   /** Встали ли мы хоть раз и не сдались ли уже. */
@@ -75,6 +76,7 @@ export function createMetrics({
   transports,
   uplink,
   screenSend,
+  screenIdle,
   broken,
   isUp,
   gaveUp,
@@ -84,11 +86,12 @@ export function createMetrics({
   // Счётчики прошлого тика по собеседникам — из них считаются потери за
   // интервал и мгновенный битрейт.
   const netHistory = new Map<string, NetSnapshot>();
-  // Входящий звук по consumerId: сколько байт видели в прошлый раз, когда они
+  // Входящий звук по consumer: сколько байт видели в прошлый раз, когда они
   // в последний раз росли и сколько раз мы уже будили эту дорожку.
-  const audioFlow = new Map<string, { bytes: number; since: number; kicks: number }>();
-  // Плашка на своей плитке трансляции: что реально уходит, а не что заказано.
-  const sendMeter = createScreenSendMeter(host);
+  let audioFlow = new WeakMap<
+    ConsumerEntry['consumer'],
+    { bytes: number; since: number; kicks: number }
+  >();
   // Что доходит до нас с чужих трансляций — в серверный лог (см. screen-telemetry.ts).
   const telemetry = createScreenTelemetry((event, detail) => host.diag(event, detail));
 
@@ -270,9 +273,16 @@ export function createMetrics({
       const snap = snaps.get(entry.producerId);
       if (!snap) continue; // дорожка закрылась под руками сборщика
       const bytes = snap.audioBytesRecv;
-      const prev = audioFlow.get(entry.consumer.id);
+      const prev = audioFlow.get(entry.consumer);
+      // Рост байтов экрана доказывает, что приём жив. Его пауза штатна,
+      // поэтому будить и чинить по тишине можно только микрофоны.
+      if (entry.source === 'screen-audio') {
+        if (prev && bytes > prev.bytes) flowing += 1;
+        audioFlow.set(entry.consumer, { bytes, since: now, kicks: 0 });
+        continue;
+      }
       if (!prev || bytes > prev.bytes) {
-        audioFlow.set(entry.consumer.id, { bytes, since: now, kicks: 0 });
+        audioFlow.set(entry.consumer, { bytes, since: now, kicks: 0 });
         flowing += 1;
         // Молчал, а теперь пошёл — снять с плитки надпись, которую поставили мы.
         if (prev?.kicks) subscriber.sayTileState(entry.peerId);
@@ -288,7 +298,7 @@ export function createMetrics({
       // через SILENCE_MS.
       const kicks = prev.kicks + 1;
       const secs = Math.round((now - prev.since) / 1000);
-      audioFlow.set(entry.consumer.id, { bytes, since: now, kicks });
+      audioFlow.set(entry.consumer, { bytes, since: now, kicks });
       const name = subscriber.nameOf(entry.peerId) ?? entry.peerId;
       console.warn(
         `[sfu] нет входящего звука от «${name}» (${entry.peerId}) ${secs}с; bytesReceived=${bytes}`,
@@ -335,8 +345,9 @@ export function createMetrics({
       // Палочки — до сторожа: сторож чинит связь, и после его ступени снимок
       // этого тика описывал бы дорожки, которых уже нет.
       updatePeerQuality(rtt, snaps);
-      host.setUplink(await uplink());
-      sendMeter.report(await screenSend());
+      const send = await screenSend();
+      host.setUplink(send?.limit ?? (await uplink()));
+      reportScreenSend(host, send, screenIdle());
       await monitorAudioFlow(snaps);
     },
 
@@ -344,8 +355,7 @@ export function createMetrics({
 
     reset() {
       netHistory.clear();
-      audioFlow.clear();
-      sendMeter.reset();
+      audioFlow = new WeakMap();
       telemetry.reset();
     },
   };

@@ -2,6 +2,7 @@
 
 import { toast } from 'sonner';
 import type { VoicePresence } from '@relay/shared';
+import { screenTransport } from './screen-profile';
 import { getSocket } from '@/lib/socket';
 import { request, requestWithin } from '@/lib/request';
 import { getSfx } from '@/lib/sfx';
@@ -57,6 +58,7 @@ import {
   isCamOn,
   isScreenOn,
   screenAudio,
+  screenFailed,
   screenDegradation,
   teardownVideo,
   transportChanged,
@@ -205,6 +207,7 @@ const host: TransportHost = {
   videoTrack: () => currentVideoTrack(),
   camOn: () => isCamOn(),
   screenOn: () => isScreenOn(),
+  screenFailed,
   screenDegradation: () => screenDegradation(),
   screenProfile: () => currentScreenProfile(),
 
@@ -1025,7 +1028,7 @@ export function initVoice() {
     publish: (what) => (what === 'camera' ? tx().publishVideo() : tx().publishScreen()),
     unpublish: (what) => (what === 'camera' ? tx().unpublishVideo() : tx().unpublishScreen()),
     retune: () => tx().retuneVideo(),
-    transport: () => (roomMode === 'sfu' ? 'sfu' : 'mesh'),
+    transport: () => screenTransport(roomMode, room),
     syncStore: syncMediaState,
     announce: broadcastMediaState,
   });

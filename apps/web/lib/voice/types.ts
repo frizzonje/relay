@@ -2,7 +2,7 @@
 
 import type { SfxName } from '@/lib/sfx';
 import type { MessageKey, Vars } from '@/lib/i18n/translate';
-import type { TileNet, TileSend, UplinkStatus, VoicePing } from '@/stores/voice';
+import type { TileNet, TileSend, UplinkStatus, VoicePing, VoiceTile } from '@/stores/voice';
 import type { ScreenProfile } from './screen-profile';
 
 /**
@@ -28,6 +28,7 @@ export interface TransportHost {
   videoTrack(): MediaStreamTrack | null;
   camOn(): boolean;
   screenOn(): boolean;
+  screenFailed(track: MediaStreamTrack): void;
   /** Тумблер «качество/ФПС» демонстрации — влияет на degradationPreference. */
   screenDegradation(): RTCDegradationPreference;
   /** Профиль трансляции: потолок кадра, кадров и битрейта (см. screen-profile.ts). */
@@ -42,7 +43,7 @@ export interface TransportHost {
   /** Что реально уходит со своей трансляции (null — не транслируем). */
   setScreenSend(send: TileSend | null): void;
   /** Трансляция собеседника: предложена, смотрим или её нет (см. VoiceTile.watch). */
-  setTileWatch(id: string, watch: 'offered' | 'watching' | null): void;
+  setTileWatch(id: string, watch: NonNullable<VoiceTile['watch']> | null): void;
   /** Снять узлы микшера, оставив плитку (пересборка соединения с тем же пиром). */
   cleanupPeerAudio(peerId: string): void;
   /**

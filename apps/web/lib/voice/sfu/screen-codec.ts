@@ -1,63 +1,30 @@
 'use client';
 
 import type { Device, RtpCodecCapability } from 'mediasoup-client/types';
-import { isWebKit } from '../engine';
+import { preferH264 } from '../screen-codec';
 import type { ScreenProfile } from '../screen-profile';
 
-/**
- * Чем кодировать трансляцию экрана.
- *
- * Умолчание mediasoup-client — первый кодек роутера, VP8, — почти везде
- * программный. На 1440p это заметная доля процессора, а у человека, который
- * показывает игру, процессор занят игрой: движок упирается в
- * `qualityLimitationReason: cpu` и сам режет кадр и кадры. Отсюда «лагает».
- * Видеокарта кодирует почти даром — если ей дать кодек, который она умеет.
- *
- * Кандидат один — H264: simulcast на медиасервере умеют только VP8 и H264 (см.
- * `IsValidTypeForCodec` в mediasoup), а без двух слоёв не будет ни плитки за
- * копейки, ни 1440p для развернувших. VP9 и AV1 там живут как SVC — отдельная
- * разведка (docs/plans/old/screen-share.md).
- *
- * Аппаратный ли кодировщик — говорит `mediaCapabilities.encodingInfo`
- * (`powerEfficient`). WebKit на этот вопрос для `webrtc` не отвечает, но H264
- * у него всегда VideoToolbox, а VP8 — программный libvpx: там H264 берём и без
- * ответа.
- */
+export function isH264(codec: RtpCodecCapability | undefined): boolean {
+  return codec?.mimeType.toLowerCase() === 'video/h264';
+}
 
-const CANDIDATE = 'video/h264';
+/** Для двух пространственных слоёв без SVC подходят VP8 и H264. */
+export function screenCodecs(device: Device) {
+  const codecs =
+    device.sendRtpCapabilities.codecs?.filter(
+      (c) => c.kind === 'video' && c.mimeType.toLowerCase() !== 'video/rtx',
+    ) ?? [];
+  const vp8 = codecs.find((c) => c.mimeType.toLowerCase() === 'video/vp8');
+  return { h264: codecs.find(isH264), vp8, defaultCodec: codecs[0] };
+}
 
-/**
- * Кодек для трансляции или `undefined` — тогда mediasoup-client берёт свой
- * первый (VP8), как и раньше.
- */
+/** Не задаём codec явно, когда VP8 и так первый. */
 export async function pickScreenCodec(
   device: Device,
   profile: ScreenProfile,
-): Promise<RtpCodecCapability | undefined> {
-  const codec = device.rtpCapabilities.codecs?.find(
-    (c) => c.kind === 'video' && c.mimeType.toLowerCase() === CANDIDATE,
-  );
-  if (!codec) return undefined;
-  const caps = typeof navigator === 'undefined' ? undefined : navigator.mediaCapabilities;
-  try {
-    const info = await caps?.encodingInfo({
-      type: 'webrtc',
-      video: {
-        contentType: codec.mimeType,
-        width: Math.round((profile.height * 16) / 9),
-        height: profile.height,
-        bitrate: profile.bitrate,
-        framerate: profile.fps,
-      },
-    });
-    if (info) return info.supported && info.powerEfficient ? codec : undefined;
-  } catch {
-    /* `webrtc` движок не знает — решаем по движку ниже */
-  }
-  return isWebKit() ? codec : undefined;
-}
-
-/** H264 — кодек без временных слоёв в нашем simulcast: просить их у него нельзя. */
-export function isH264(codec: RtpCodecCapability | undefined): boolean {
-  return codec?.mimeType.toLowerCase() === CANDIDATE;
+  settings: MediaTrackSettings,
+) {
+  const { h264, vp8, defaultCodec } = screenCodecs(device);
+  if (h264 && (!vp8 || (await preferH264(profile, settings, h264.mimeType)))) return h264;
+  return defaultCodec === vp8 ? undefined : vp8;
 }

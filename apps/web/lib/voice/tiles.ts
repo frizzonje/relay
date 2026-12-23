@@ -186,7 +186,7 @@ export function setTileSend(id: string, send: TileSend | null) {
   syncTiles();
 }
 
-export function setTileWatch(id: string, watch: 'offered' | 'watching' | null) {
+export function setTileWatch(id: string, watch: NonNullable<VoiceTile['watch']> | null) {
   const t = tiles.get(id);
   const next = watch ?? undefined;
   if (!t || t.watch === next) return;

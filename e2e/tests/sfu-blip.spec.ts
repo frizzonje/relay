@@ -11,6 +11,7 @@ import {
   unique,
 } from '../fixtures/stand';
 import { CADDY_CONTAINER, dockerReachable, restartContainer } from '../fixtures/docker';
+import { fakeScreenAndSpy, received } from '../fixtures/screen';
 
 /**
  * Моргание сети посреди звонка через медиасервер.
@@ -74,8 +75,14 @@ test('моргание сети под звонком через медиасе�
   const her = unique('Аня');
   const him = unique('Борис');
 
-  const anya = await person(browser, her, { permissions: ['microphone'] });
-  const boris = await person(browser, him, { permissions: ['microphone'] });
+  const anya = await person(browser, her, {
+    permissions: ['microphone'],
+    initScript: fakeScreenAndSpy,
+  });
+  const boris = await person(browser, him, {
+    permissions: ['microphone'],
+    initScript: fakeScreenAndSpy,
+  });
 
   await createServer(anya, home, unique('текстовый'));
   await createVoiceChannel(anya, room, 'sfu');
@@ -88,6 +95,12 @@ test('моргание сети под звонком через медиасе�
   });
   await connected(anya);
   await connected(boris);
+
+  await anya.getByRole('button', { name: 'Share the screen' }).click();
+  await boris.getByRole('button', { name: 'Watch', exact: true }).click();
+  await expect
+    .poll(async () => (await received(boris)).frames, { timeout: 30_000 })
+    .toBeGreaterThan(0);
 
   // Сдавшийся вход говорит тостом, разобранные транспорты — надписью на плитке.
   const alarms = ['media server is unavailable', 'Lost the server', 'reconnecting…'];
@@ -107,4 +120,14 @@ test('моргание сети под звонком через медиасе�
   await expect(anya.getByText('direct', { exact: true })).toHaveCount(0);
   await connected(anya);
   await connected(boris);
+
+  // Проверяем прирост после восстановления, чтобы не принять застывший
+  // последний кадр за работающий показ. Повторно «Смотреть» не нажимаем.
+  const after = await received(boris);
+  await expect
+    .poll(async () => (await received(boris)).frames, { timeout: 20_000 })
+    .toBeGreaterThan(after.frames);
+  await tile(boris, her).hover();
+  await boris.getByRole('button', { name: 'Stop watching' }).click();
+  await expect(anya.getByText('Nobody watching', { exact: true })).toBeVisible({ timeout: 20_000 });
 });

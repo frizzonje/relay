@@ -475,8 +475,8 @@ fn main() {
             // самого relay (WASAPI process-loopback exclude на Windows; вне неё —
             // no-op). Web-UI шлёт start/stop, Rust отдаёт PCM-кадры событиями.
             let h = handle.clone();
-            handle.listen("screen-audio-start", move |_event| {
-                screen_audio::start(&h);
+            handle.listen("screen-audio-start", move |event| {
+                screen_audio::start(&h, screen_audio::requested_channels(event.payload()));
             });
             handle.listen("screen-audio-stop", move |_event| {
                 screen_audio::stop();

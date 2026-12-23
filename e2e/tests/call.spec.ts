@@ -1,3 +1,4 @@
+import { fakeScreenAndSpy, received, sentLayers } from '../fixtures/screen';
 import { expect, type Browser, type Page } from '@playwright/test';
 import {
   connected,
@@ -115,8 +116,14 @@ test('звонок принят — доказано состоянием RTCPee
   const him = unique('Борис');
   const hello = unique('привет');
 
-  const anya = await person(browser, her, { permissions: ['microphone'] });
-  const boris = await person(browser, him, { permissions: ['microphone'] });
+  const anya = await person(browser, her, {
+    permissions: ['microphone'],
+    initScript: fakeScreenAndSpy,
+  });
+  const boris = await person(browser, him, {
+    permissions: ['microphone'],
+    initScript: fakeScreenAndSpy,
+  });
 
   await openDirect(anya);
   await writeTo(anya, him, hello);
@@ -153,6 +160,23 @@ test('звонок принят — доказано состоянием RTCPee
   // `connected()` в fixtures/stand.ts и voice.spec.ts, тот же приём).
   await connected(anya);
   await connected(boris);
+
+  await anya.getByRole('button', { name: 'Share the screen' }).click();
+  await expect(anya.getByRole('button', { name: 'Picture', exact: true })).toHaveAttribute(
+    'title',
+    /1440p/,
+  );
+  const watch = boris.getByRole('button', { name: 'Watch', exact: true });
+  await expect(watch).toBeVisible();
+  expect((await received(boris)).frames).toBe(0);
+  await watch.click();
+  await expect
+    .poll(async () => (await received(boris)).height, { timeout: 30000 })
+    .toBeGreaterThan(720);
+  const sent = await sentLayers(anya);
+  console.log('личный звонок', sent, await received(boris));
+  expect(Object.values(sent.heights)).toHaveLength(1);
+  expect(Object.values(sent.heights)[0]).toBeGreaterThan(720);
 
   // Уход любого кончает разговор сразу — комната на одного не бывает.
   //

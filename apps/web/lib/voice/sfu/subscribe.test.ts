@@ -15,7 +15,14 @@ vi.stubGlobal('MediaStream', class {});
  * класть порт сервера ради тех, кто трансляцию даже не открывал.
  */
 /** `gate` придерживает ответ сервера на `consume`, пока тест его не отпустит. */
-function setup(opts: { gate?: Promise<void> } = {}) {
+function setup(
+  opts: {
+    gate?: Promise<void>;
+    deferred?: boolean;
+    receiverGate?: Promise<void>;
+    reject?: (event: string, id: string) => string | undefined | Promise<string | undefined>;
+  } = {},
+) {
   const watch = new Map<string, string | null>();
   const host = {
     addTile: vi.fn(),
@@ -27,38 +34,54 @@ function setup(opts: { gate?: Promise<void> } = {}) {
     diag: vi.fn(),
   } as unknown as TransportHost;
   const asked: { event: string; payload: { producerId?: string; consumerId?: string } }[] = [];
-  const ask = vi.fn(async (event: string, payload: { producerId?: string }) => {
-    asked.push({ event, payload });
-    if (event === 'consume') {
-      await opts.gate;
-      return {
-        ok: true,
-        consumer: {
-          id: `c-${payload.producerId}`,
-          producerId: payload.producerId,
-          kind: payload.producerId?.match(/:(mic|screen-audio)/) ? 'audio' : 'video',
-          rtpParameters: {},
-          source: payload.producerId?.split(':')[1],
-        },
-      };
-    }
-    return { ok: true };
-  });
+  const ask = vi.fn(
+    async (
+      event: string,
+      payload: { producerId?: string; consumerId?: string },
+      onError?: (reason: string) => void,
+    ) => {
+      asked.push({ event, payload });
+      if (opts.reject) {
+        const reason = await opts.reject(event, payload.producerId ?? payload.consumerId ?? '');
+        if (reason) {
+          if (reason !== 'timeout') onError?.(reason);
+          return null;
+        }
+      }
+      if (event === 'consume') {
+        await opts.gate;
+        return {
+          ok: true,
+          consumer: {
+            id: `c-${payload.producerId}`,
+            producerId: payload.producerId,
+            kind: payload.producerId?.match(/:(mic|screen-audio)/) ? 'audio' : 'video',
+            rtpParameters: {},
+            source: payload.producerId?.split(':')[1],
+          },
+        };
+      }
+      return { ok: true };
+    },
+  );
   const transport = {
     id: 'recv',
-    consume: vi.fn(async (o: { id: string; producerId: string; kind: string }) => ({
-      id: o.id,
-      producerId: o.producerId,
-      kind: o.kind,
-      closed: false,
-      track: { muted: false, addEventListener: vi.fn() },
-      close: vi.fn(),
-    })),
+    consume: vi.fn(async (o: { id: string; producerId: string; kind: string }) => {
+      await opts.receiverGate;
+      return {
+        id: o.id,
+        producerId: o.producerId,
+        kind: o.kind,
+        closed: false,
+        track: { muted: false, addEventListener: vi.fn() },
+        close: vi.fn(),
+      };
+    }),
   };
   const subscriber = createSubscriber({
     host,
-    recvTransport: () => transport as unknown as Transport,
-    device: () => ({ rtpCapabilities: {} }) as unknown as Device,
+    recvTransport: () => (opts.deferred ? null : (transport as unknown as Transport)),
+    device: () => ({ recvRtpCapabilities: {} }) as unknown as Device,
     ask: ask as never,
     linked: () => true,
   });
@@ -135,8 +158,25 @@ describe('трансляция по кнопке «Смотреть»', () => {
     expect(asked('close-consumer')).toEqual([{ consumerId: 'c-a:screen' }]);
   });
 
+  it.each(['no-consumer', 'timeout'])(
+    'не повторяет закрытие после %s и смены транспорта',
+    async (reason) => {
+      const { subscriber, asked } = setup({
+        reject: (event) => (event === 'close-consumer' ? reason : undefined),
+      });
+      subscriber.addPeer('a', 'Аня');
+      await subscriber.consume('a', info('a', 'screen'));
+      await subscriber.watch('a');
+      subscriber.unwatch('a');
+      await Promise.resolve();
+      if (reason === 'timeout') subscriber.detachInFlight();
+      subscriber.retryClosures();
+      expect(asked('close-consumer')).toHaveLength(1);
+    },
+  );
+
   it('«Перестать» посреди подписки — поток не приходит, серверу сказано', async () => {
-    const { subscriber, asked } = setup();
+    const { subscriber, asked, transport } = setup();
     subscriber.addPeer('a', 'Аня');
     await subscriber.consume('a', info('a', 'screen'));
 
@@ -146,6 +186,7 @@ describe('трансляция по кнопке «Смотреть»', () => {
 
     expect(subscriber.entries()).toEqual([]);
     expect(asked('close-consumer')).toEqual([{ consumerId: 'c-a:screen' }]);
+    expect(transport.consume).not.toHaveBeenCalled();
     expect(asked('resume')).toHaveLength(0);
   });
 
@@ -196,6 +237,153 @@ describe('трансляция по кнопке «Смотреть»', () => {
   });
 });
 
+describe('отказ трансляции', () => {
+  async function ready(opts: Parameters<typeof setup>[0]) {
+    const env = setup(opts);
+    env.subscriber.addPeer('a', 'Аня');
+    for (const source of ['mic', 'screen', 'screen-audio'] as const) {
+      await env.subscriber.consume('a', info('a', source));
+    }
+    return env;
+  }
+
+  it.each([
+    ['consume', 'cannot-consume', 'unsupported'],
+    ['consume', 'timeout', 'failed'],
+    ['resume', 'not-found', 'failed'],
+  ])('%s: %s не гасит голос и не запускает звук экрана', async (stage, error, state) => {
+    const { subscriber, watch, consumed, asked } = await ready({
+      reject: (event, id) => (event === stage && id.endsWith(':screen') ? error : undefined),
+    });
+    const attempt = subscriber.watch('a');
+    expect(watch.get('a')).toBe('starting');
+    await attempt;
+    expect(watch.get('a')).toBe(state);
+    expect(consumed()).toEqual(['a:mic', 'a:screen']);
+    expect(subscriber.entries().map((e) => e.source)).toEqual(['mic']);
+    expect(asked('close-consumer')).toEqual(
+      stage === 'resume' ? [{ consumerId: 'c-a:screen' }] : [],
+    );
+    await subscriber.consume('a', info('a', 'screen'));
+    expect(watch.get('a')).toBe(state);
+    subscriber.producerClosed('a:screen');
+    expect(watch.get('a')).not.toBe(state);
+    await subscriber.consume('a', { ...info('a', 'screen'), id: 'a:screen:2' });
+    expect(watch.get('a')).toBe('offered');
+  });
+
+  it('локальная ошибка декодера закрывает серверную подписку, повтор работает', async () => {
+    const { subscriber, watch, asked, transport } = await ready({});
+    transport.consume.mockRejectedValueOnce(new Error('codec'));
+    await subscriber.watch('a');
+    expect(watch.get('a')).toBe('failed');
+    expect(asked('close-consumer')).toEqual([{ consumerId: 'c-a:screen' }]);
+    await subscriber.watch('a');
+    expect(watch.get('a')).toBe('watching');
+    expect(subscriber.entries().map((e) => e.source)).toEqual(['mic', 'screen', 'screen-audio']);
+  });
+
+  it.each(['consume', 'resume'])('поздний отказ %s не завершит новый просмотр', async (stage) => {
+    let finish!: (value: string) => void;
+    let first = true;
+    const { subscriber, watch } = await ready({
+      reject: (event, id) => {
+        if (first && event === stage && id.endsWith(':screen')) {
+          first = false;
+          return new Promise<string>((resolve) => (finish = resolve));
+        }
+      },
+    });
+    const old = subscriber.watch('a');
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    subscriber.unwatch('a');
+    await subscriber.watch('a');
+    finish('cannot-consume');
+    await old;
+    expect(watch.get('a')).toBe('watching');
+    expect(subscriber.entries().map((e) => e.source)).toEqual(['mic', 'screen', 'screen-audio']);
+  });
+
+  it('отказ первого resume скрытой плитки снимает видео до запуска звука', async () => {
+    const { subscriber, watch, asked } = await ready({
+      reject: (event, id) => (event === 'resume' && id.endsWith(':screen') ? 'timeout' : undefined),
+    });
+    subscriber.setView('a', 0);
+    await subscriber.watch('a');
+    expect(watch.get('a')).toBe('starting');
+    subscriber.setView('a', 300);
+    await vi.waitFor(() => expect(watch.get('a')).toBe('failed'));
+    expect(subscriber.entries().map((e) => e.source)).toEqual(['mic']);
+    expect(asked('close-consumer')).toContainEqual({ consumerId: 'c-a:screen' });
+  });
+
+  it('новый resume после паузы снимает звук при отказе и не задевает микрофон', async () => {
+    let reject = false;
+    const { subscriber, watch, asked } = await ready({
+      reject: (event, id) =>
+        reject && event === 'resume' && id.endsWith(':screen') ? 'timeout' : undefined,
+    });
+    await subscriber.watch('a');
+    subscriber.setView('a', 0);
+    reject = true;
+    subscriber.setView('a', 600);
+    expect(watch.get('a')).toBe('starting');
+    await vi.waitFor(() => expect(watch.get('a')).toBe('failed'));
+    expect(subscriber.entries().map((e) => e.source)).toEqual(['mic']);
+    expect(asked('close-consumer')).toEqual([
+      { consumerId: 'c-a:screen' },
+      { consumerId: 'c-a:screen-audio' },
+    ]);
+  });
+
+  it('при пересборке звук ждёт новый resume даже при обратном порядке подписок', async () => {
+    const { subscriber, watch, consumed } = await ready({});
+    await subscriber.watch('a');
+    subscriber.dropConsumer('a:screen');
+    subscriber.dropConsumer('a:screen-audio');
+    await subscriber.consume('a', info('a', 'screen-audio'));
+    expect(watch.get('a')).toBe('starting');
+    expect(consumed()).toEqual(['a:mic', 'a:screen', 'a:screen-audio']);
+    await subscriber.consume('a', info('a', 'screen'));
+    expect(watch.get('a')).toBe('watching');
+    expect(consumed().slice(-2)).toEqual(['a:screen', 'a:screen-audio']);
+  });
+
+  it('звук после закрытия видео ждёт подтверждения нового показа', async () => {
+    const { subscriber, consumed } = await ready({});
+    await subscriber.watch('a');
+    subscriber.producerClosed('a:screen');
+    subscriber.producerClosed('a:screen-audio');
+    await subscriber.consume('a', { ...info('a', 'screen-audio'), id: 'a:screen-audio:2' });
+    expect(consumed()).toEqual(['a:mic', 'a:screen', 'a:screen-audio']);
+    await subscriber.consume('a', { ...info('a', 'screen'), id: 'a:screen:2' });
+    expect(consumed().slice(-2)).toEqual(['a:screen:2', 'a:screen-audio:2']);
+  });
+
+  it('отказ звука не снимает видео', async () => {
+    const { subscriber, watch, asked } = await ready({
+      reject: (event, id) =>
+        event === 'resume' && id.endsWith(':screen-audio') ? 'timeout' : undefined,
+    });
+    await subscriber.watch('a');
+    expect(watch.get('a')).toBe('watching');
+    expect(subscriber.entries().map((e) => e.source)).toEqual(['mic', 'screen']);
+    expect(asked('close-consumer')).toEqual([{ consumerId: 'c-a:screen-audio' }]);
+  });
+
+  it('закрытие до готовности транспорта не воскресит отложенную подписку', async () => {
+    const opts = { deferred: true };
+    const { subscriber, watch, consumed } = await ready(opts);
+    await subscriber.watch('a');
+    subscriber.producerClosed('a:screen');
+    subscriber.producerClosed('a:screen-audio');
+    opts.deferred = false;
+    await subscriber.drainPending();
+    expect(watch.get('a')).toBeNull();
+    expect(consumed()).toEqual(['a:mic']);
+  });
+});
+
 describe('слой трансляции', () => {
   async function watching() {
     const env = setup();
@@ -233,11 +421,13 @@ describe('слой трансляции', () => {
   });
 
   it('подписка на трансляцию, которую сейчас не видно, с паузы не отпускается', async () => {
-    const { subscriber, asked } = await watching();
+    const { subscriber, asked, watch } = await watching();
     subscriber.setView('a', 0);
     await subscriber.watch('a');
     expect(asked('resume')).toHaveLength(0);
+    expect(watch.get('a')).toBe('starting');
     subscriber.setView('a', 900);
+    await vi.waitFor(() => expect(watch.get('a')).toBe('watching'));
     expect(asked('resume')).toHaveLength(1);
     expect(asked('preferred-layers').at(-1)?.spatialLayer).toBe(1);
   });
@@ -280,9 +470,10 @@ describe('дорожка кончилась, пока на неё подписы
 
   it('приём разобрали и собрали заново — новая подписка того же потока живёт', async () => {
     const { gate, open } = held();
-    const { subscriber, transport } = setup({ gate });
+    const { subscriber, transport } = setup({ receiverGate: gate });
     subscriber.addPeer('a', 'Аня');
     const stale = subscriber.consume('a', info('a', 'mic'));
+    await vi.waitFor(() => expect(transport.consume).toHaveBeenCalledOnce());
     subscriber.clear();
     subscriber.addPeer('a', 'Аня');
     const fresh = subscriber.consume('a', info('a', 'mic'));
@@ -301,9 +492,10 @@ describe('дорожка кончилась, пока на неё подписы
    */
   it('пересборка забирает и подписки в полёте — их можно подписать заново', async () => {
     const { gate, open } = held();
-    const { subscriber, transport } = setup({ gate });
+    const { subscriber, transport } = setup({ receiverGate: gate });
     subscriber.addPeer('a', 'Аня');
     const stale = subscriber.consume('a', info('a', 'mic'));
+    await vi.waitFor(() => expect(transport.consume).toHaveBeenCalledOnce());
     const again = subscriber.detachInFlight();
     expect(again.map(({ peerId, info: i }) => [peerId, i.id])).toEqual([['a', 'a:mic']]);
     const fresh = subscriber.consume('a', info('a', 'mic'));

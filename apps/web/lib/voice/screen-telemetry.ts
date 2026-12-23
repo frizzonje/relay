@@ -1,5 +1,7 @@
 'use client';
 
+import { layerKey, sendingLayer, type LayerCounters } from './stats';
+
 /**
  * Телеметрия трансляции: что реально снимается, кодируется и доходит до
  * зрителя — строкой в серверный лог (`voice-diag`).
@@ -16,7 +18,8 @@
  */
 
 /** Поля отчёта `getStats`, которые читает телеметрия. */
-interface Rec {
+interface Rec extends LayerCounters {
+  powerEfficientEncoder?: boolean;
   type?: string;
   kind?: string;
   mediaType?: string;
@@ -49,7 +52,7 @@ const PULSE_MS = 30_000;
 
 export interface TxLayer {
   rid: string;
-  /** Чем различать слои между тиками: rid, а где его нет (Safari) — ssrc. */
+  /** Чем различать слои между тиками: SSRC и RID либо ключ записи отчёта. */
   key: string;
   width: number;
   height: number;
@@ -61,6 +64,11 @@ export interface TxLayer {
   limit: string;
   /** Слой идёт: движок выключает верхний, когда канала на него не хватает. */
   sending: boolean;
+  implementation: string | null;
+  efficient: boolean | null;
+  encodeMs: number | null;
+  counters: LayerCounters;
+  previousBytes?: number;
 }
 
 export interface TxSample {
@@ -89,24 +97,39 @@ function bweOf(report: RTCStatsReport): number | null {
 }
 
 /** Исходящие слои трансляции из отчёта её producer'а (sender'а). */
-export function readTx(report: RTCStatsReport): TxSample {
+export function readTx(report: RTCStatsReport, previous?: Map<string, LayerCounters>): TxSample {
   const layers: TxLayer[] = [];
   let codec: string | null = null;
   let impl: string | null = null;
-  report.forEach((raw) => {
+  report.forEach((raw, id) => {
     const r = raw as Rec;
     if (r.type !== 'outbound-rtp' || !isVideo(r)) return;
     const height = r.frameHeight ?? 0;
+    const key = layerKey(r, id);
+    const before = previous?.get(key);
+    const frames =
+      r.framesEncoded != null && before?.framesEncoded != null
+        ? r.framesEncoded - before.framesEncoded
+        : 0;
+    const seconds =
+      r.totalEncodeTime != null && before?.totalEncodeTime != null
+        ? r.totalEncodeTime - before.totalEncodeTime
+        : -1;
     layers.push({
       rid: r.rid ?? '-',
-      key: r.rid ?? `ssrc${r.ssrc ?? layers.length}`,
+      key,
       width: r.frameWidth ?? 0,
       height,
       fps: r.framesPerSecond != null ? Math.round(r.framesPerSecond) : null,
       bytes: r.bytesSent ?? 0,
       targetKbps: r.targetBitrate != null ? Math.round(r.targetBitrate / 1000) : null,
       limit: r.qualityLimitationReason ?? 'none',
-      sending: r.active !== false && height > 0,
+      sending: sendingLayer(r, before),
+      implementation: r.encoderImplementation ?? null,
+      efficient: r.powerEfficientEncoder ?? null,
+      encodeMs: frames > 0 && seconds >= 0 ? (1000 * seconds) / frames : null,
+      counters: r,
+      previousBytes: before?.bytesSent,
     });
     codec ??= codecOf(report, r);
     if (r.encoderImplementation) impl = r.encoderImplementation;
@@ -172,7 +195,11 @@ function formatTx(s: TxSample, rates: Map<string, number | null>): string {
       ? `${l.rid} ${l.width}x${l.height}@${l.fps ?? '?'} ${mbit(rates.get(l.key) ?? null)}/${mbit(l.targetKbps)}${LIMIT_TAG[l.limit] ?? ` ${l.limit}`}`
       : `${l.rid} off${LIMIT_TAG[l.limit] ?? ` ${l.limit}`}`,
   );
-  return `${layers.join(' | ')} | bwe ${mbit(s.bweKbps)} ${s.codec ?? '?'} ${s.impl ?? ''}`.trim();
+  const encoders = s.layers.map(
+    (l) =>
+      `${l.rid} ${l.implementation ?? '?'} efficient=${l.efficient ?? '?'} ${l.encodeMs?.toFixed(1) ?? '?'}ms`,
+  );
+  return `${layers.join(' | ')} | bwe ${mbit(s.bweKbps)} ${s.codec ?? '?'} | ${encoders.join(' | ')}`;
 }
 
 function formatRx(s: RxSample, kbps: number | null, layer: number | null): string {
@@ -202,30 +229,33 @@ export function createScreenTelemetry(
   now: () => number = Date.now,
 ): ScreenTelemetry {
   let txLast: { key: string; at: number } | undefined;
-  const txBytes = new Map<string, { bytes: number; at: number }>();
+  const previous = new Map<string, LayerCounters>();
+  let previousAt = 0;
   const rxLast = new Map<string, { key: string; at: number; bytes: number; bytesAt: number }>();
 
   return {
     tx(report) {
       if (!report) {
         txLast = undefined;
-        txBytes.clear();
+        previous.clear();
         return;
       }
-      const sample = readTx(report);
+      const sample = readTx(report, previous);
+      previous.clear();
       if (!sample.layers.length) return;
       const t = now();
       const rates = new Map<string, number | null>();
       for (const l of sample.layers) {
-        const before = txBytes.get(l.key);
+        const before = l.previousBytes;
         rates.set(
           l.key,
-          before && l.bytes >= before.bytes && t > before.at
-            ? Math.round(((l.bytes - before.bytes) * 8) / (t - before.at))
+          before != null && l.bytes >= before && t > previousAt
+            ? Math.round(((l.bytes - before) * 8) / (t - previousAt))
             : null,
         );
-        txBytes.set(l.key, { bytes: l.bytes, at: t });
+        previous.set(l.key, l.counters);
       }
+      previousAt = t;
       const key = txKey(sample);
       if (!due(txLast, key, t)) return;
       txLast = { key, at: t };
@@ -257,7 +287,7 @@ export function createScreenTelemetry(
 
     reset() {
       txLast = undefined;
-      txBytes.clear();
+      previous.clear();
       rxLast.clear();
     },
   };

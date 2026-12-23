@@ -62,6 +62,38 @@ describe('boostVideoBitrate', () => {
     ].join('\r\n');
     expect(boostVideoBitrate(h264)).toContain('x-google-start-bitrate');
   });
+
+  it('обновляет готовый потолок и добавляет недостающий fmtp только в видеолинии', () => {
+    const raw = [
+      'm=audio 9 RTP 111 96',
+      'a=rtpmap:111 opus/48000/2',
+      'a=fmtp:111 minptime=10',
+      'a=rtpmap:96 red/48000/2',
+      'a=fmtp:96 111/111',
+      'm=video 9 RTP 96 97 98',
+      'a=rtpmap:96 H264/90000',
+      'a=fmtp:96 profile-level-id=42e01f;x-google-start-bitrate=4000;x-google-max-bitrate=8000',
+      'a=rtpmap:97 VP8/90000',
+      'a=rtpmap:98 rtx/90000',
+      'a=fmtp:98 apt=97',
+      '',
+    ].join('\r\n');
+    const out = boostVideoBitrate(raw, 20_000)!;
+    expect(out.split('m=video')[0]).toBe(raw.split('m=video')[0]);
+    expect(out).toContain('profile-level-id=42e01f');
+    expect(out).not.toContain('x-google-max-bitrate=8000');
+    expect(out.match(/x-google-max-bitrate=20000/g)).toHaveLength(2);
+    expect(out).toContain('a=rtpmap:97 VP8/90000\r\na=fmtp:97 ');
+    expect(out.endsWith('a=fmtp:98 apt=97\r\n')).toBe(true);
+    expect(boostVideoBitrate(out, 20_000)).toBe(out);
+  });
+
+  it('минимальный и стартовый битрейты не превышают заданный потолок', () => {
+    const out = boostVideoBitrate(sdp, 1000)!;
+    expect(out).toContain('x-google-min-bitrate=1000');
+    expect(out).toContain('x-google-start-bitrate=1000');
+    expect(out).toContain('x-google-max-bitrate=1000');
+  });
 });
 
 // Голос и звук демонстрации — две аудиолинии, как у собеседника, который

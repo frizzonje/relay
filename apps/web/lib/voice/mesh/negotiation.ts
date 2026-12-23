@@ -1,11 +1,11 @@
 'use client';
 
-import type { SdpPayload } from '@relay/shared';
+import { settingSpec, type SdpPayload } from '@relay/shared';
 import { getSocket } from '@/lib/socket';
 import { tx } from '@/lib/i18n';
 import type { TransportHost } from '../types';
 import { preferRedForVoice } from './red';
-import { tuneSdp } from './senders';
+import { tuneSdp, type Senders } from './senders';
 
 /**
  * Perfect negotiation: кто кому уступает при встречных offer'ах, куда девать
@@ -37,6 +37,8 @@ export interface NegotiationPeer {
 
 export interface NegotiationDeps {
   host: TransportHost;
+  inCall(): boolean;
+  prepareScreenOffer: Senders['prepareScreenOffer'];
   /** Собеседник из таблицы пиров; null — его уже нет. */
   peer(peerId: string): NegotiationPeer | null;
   /** Выбросить соединение, оставив плитку. */
@@ -60,7 +62,7 @@ export interface Negotiation {
 }
 
 interface Talk {
-  makingOffer: boolean;
+  makingOffer: symbol | null;
   ignoreOffer: boolean;
   /** Кандидаты, приехавшие раньше remoteDescription: добавить их пока нельзя. */
   pending: RTCIceCandidateInit[];
@@ -70,6 +72,8 @@ interface Talk {
 
 export function createNegotiation({
   host,
+  inCall,
+  prepareScreenOffer,
   peer,
   dropConnection,
   createPeer,
@@ -77,10 +81,14 @@ export function createNegotiation({
 }: NegotiationDeps): Negotiation {
   const talks = new Map<string, Talk>();
 
+  // В личном звонке слот камеры может стать экраном без новых переговоров.
+  // В SDP сразу разрешаем весь диапазон каталога, текущее ограничение ставит sender.
+  const maxKbps = () => (inCall() ? settingSpec('voice.screenBitrateKbps')?.max : undefined);
+
   function talkOf(peerId: string): Talk {
     let talk = talks.get(peerId);
     if (!talk) {
-      talk = { makingOffer: false, ignoreOffer: false, pending: [], fingerprint: null };
+      talk = { makingOffer: null, ignoreOffer: false, pending: [], fingerprint: null };
       talks.set(peerId, talk);
     }
     return talk;
@@ -102,22 +110,28 @@ export function createNegotiation({
   return {
     async offerTo(peerId, pc) {
       const talk = talkOf(peerId);
+      const attempt = Symbol();
+      const current = () => talk.makingOffer === attempt && pc.signalingState === 'stable';
       try {
-        talk.makingOffer = true;
+        talk.makingOffer = attempt;
+        if (inCall() && host.screenOn()) {
+          await prepareScreenOffer(peerId, pc, current);
+          if (!current()) return;
+        }
         preferRedForVoice(pc);
         const offer = await pc.createOffer();
         // Пока ждали createOffer, мог прийти встречный offer (glare) и сменить
         // состояние. Тогда свой локальный offer уже не нужен: ответим в onOffer,
         // и наш answer заодно унесёт собеседнику свежие дорожки. Без этой
         // проверки setLocalDescription упал бы и оставил связь полусобранной.
-        if (pc.signalingState !== 'stable') return;
-        offer.sdp = tuneSdp(offer.sdp);
+        if (!current()) return;
+        offer.sdp = tuneSdp(offer.sdp, maxKbps());
         await pc.setLocalDescription(offer);
         getSocket().emit('offer', { to: peerId, sdp: pc.localDescription as SdpPayload });
       } catch (err) {
         console.error('negotiation failed:', err);
       } finally {
-        talk.makingOffer = false;
+        if (talk.makingOffer === attempt) talk.makingOffer = null;
       }
     },
 
@@ -159,9 +173,11 @@ export function createNegotiation({
       const pc = who.pc;
       const talk = talkOf(from);
 
-      const collision = talk.makingOffer || pc.signalingState !== 'stable';
+      const collision = talk.makingOffer !== null || pc.signalingState !== 'stable';
       talk.ignoreOffer = !who.polite && collision;
       if (talk.ignoreOffer) return;
+      // Пока идёт проба кодека, встречный offer может уже получить ответ и вернуть stable.
+      talk.makingOffer = null;
 
       try {
         await pc.setRemoteDescription(sdp as RTCSessionDescriptionInit);
@@ -169,7 +185,7 @@ export function createNegotiation({
         await drainCandidates(from, pc);
         preferRedForVoice(pc);
         const answer = await pc.createAnswer();
-        answer.sdp = tuneSdp(answer.sdp);
+        answer.sdp = tuneSdp(answer.sdp, maxKbps());
         await pc.setLocalDescription(answer);
         getSocket().emit('answer', { to: from, sdp: pc.localDescription as SdpPayload });
 

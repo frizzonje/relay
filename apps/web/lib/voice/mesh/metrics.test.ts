@@ -38,6 +38,7 @@ describe('mesh metrics tick', () => {
       silence,
       peers: () => new Map(table),
       inRoom: () => room,
+      watchingScreen: () => false,
       receivesScreen: () => false,
       repair: vi.fn(),
     });
@@ -46,6 +47,8 @@ describe('mesh metrics tick', () => {
       silence,
       host,
       release,
+      addViewer: (getStats: RTCPeerConnection['getStats']) =>
+        table.set('b', { name: 'Борис', pc: { getStats } as RTCPeerConnection, connected: true }),
       rebuild: () => (table = new Map([['a', { name: 'Аня', pc: pc(0), connected: true }]])),
       leave: () => {
         room = false;
@@ -73,4 +76,73 @@ describe('mesh metrics tick', () => {
     expect(host.setPing).not.toHaveBeenCalled();
     expect(silence.check).not.toHaveBeenCalled();
   });
+
+  it('discards earlier samples when a connection changes during the last getStats', async () => {
+    const { metrics, host, release, addViewer, rebuild } = setup();
+    addViewer(async () => {
+      rebuild();
+      return new Map() as RTCStatsReport;
+    });
+    release();
+    await metrics.tick();
+    expect(host.setTileNet).not.toHaveBeenCalled();
+  });
+});
+
+it('после паузы зрителя в битрейт попадает только прирост байтов', async () => {
+  vi.useFakeTimers();
+  try {
+    const track = {};
+    const host = {
+      setPing: vi.fn(),
+      setScreenSend: vi.fn(),
+      setTileNet: vi.fn(),
+      setUplink: vi.fn(),
+      diag: vi.fn(),
+      screenOn: () => true,
+      videoTrack: () => track,
+    };
+    const peer = (bytes: number[]) => ({
+      name: 'peer',
+      connected: true,
+      pc: {
+        getStats: async () => {
+          const sent = bytes.shift()!;
+          return new Map([
+            [
+              'video',
+              {
+                type: 'outbound-rtp',
+                kind: 'video',
+                frameHeight: 720,
+                framesPerSecond: 30,
+                framesEncoded: sent / 10000,
+                bytesSent: sent,
+              },
+            ],
+          ]);
+        },
+      } as unknown as RTCPeerConnection,
+    });
+    const table = new Map([
+      ['a', peer([1e6, 2e6, 3e6])],
+      ['b', peer([90e6, 90e6, 91e6])],
+    ]);
+    const metrics = createMetrics({
+      host: host as unknown as TransportHost,
+      peers: () => table,
+      inRoom: () => true,
+      receivesScreen: () => true,
+      watchingScreen: () => false,
+      silence: { check: () => [] } as unknown as Silence,
+      repair: vi.fn(),
+    });
+    for (let i = 0; i < 3; i++) {
+      await metrics.tick();
+      vi.advanceTimersByTime(1000);
+    }
+    expect(host.setScreenSend.mock.lastCall?.[0].kbps).toBe(16000);
+  } finally {
+    vi.useRealTimers();
+  }
 });

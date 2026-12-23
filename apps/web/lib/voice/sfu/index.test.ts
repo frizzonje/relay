@@ -72,17 +72,29 @@ let devices = 0;
 const failOnce = new Set<string>();
 const produced: string[] = [];
 
+const setScreenParameters = vi.fn();
 function fakeTransport(id: string) {
+  const handlers: Record<string, Handler> = {};
   return {
+    handlers,
     id,
     connectionState: 'connected',
-    on() {},
+    on(event: string, handler: Handler) {
+      handlers[event] = handler;
+    },
     close() {},
     async produce({ track, appData }: { track: { kind: string }; appData: { source: string } }) {
-      if (failOnce.delete(appData.source)) throw new Error('socket has been disconnected');
+      const { id } = await new Promise<{ id: string }>((resolve, reject) =>
+        handlers.produce({ kind: track.kind, appData, rtpParameters: {} }, resolve, reject),
+      );
       produced.push(appData.source);
       return {
-        id: `prod-${appData.source}`,
+        id,
+        track,
+        rtpSender:
+          appData.source === 'screen'
+            ? { getParameters: () => ({ encodings: [{}] }), setParameters: setScreenParameters }
+            : undefined,
         kind: track.kind,
         closed: false,
         rtpParameters: { codecs: [{ mimeType: 'x' }] },
@@ -98,7 +110,8 @@ function fakeTransport(id: string) {
 
 vi.mock('mediasoup-client', () => ({
   Device: class {
-    rtpCapabilities = {};
+    sendRtpCapabilities = {};
+    recvRtpCapabilities = {};
     constructor() {
       devices += 1;
     }
@@ -133,6 +146,7 @@ function makeHost() {
     setScreenSend: vi.fn(),
     setTileState: vi.fn(),
     setTileNet: vi.fn(),
+    setTileWatch: vi.fn(),
   } as unknown as TransportHost & {
     diag: ReturnType<typeof vi.fn>;
     transportLost: ReturnType<typeof vi.fn>;
@@ -277,7 +291,16 @@ describe('сессии SFU-транспорта', () => {
  * Сервер отвечает на всё «ок», транспорт заводит с id по направлению.
  */
 function serverSaysOk(event: string, payload: unknown, reply: Reply) {
-  if (event === 'create-transport') {
+  if (event === 'produce') {
+    const { source } = payload as { source: string };
+    if (failOnce.delete(source)) {
+      const s = sockets[sockets.length - 1];
+      s.connected = false;
+      s.handlers.disconnect();
+      return reply(new Error('socket has been disconnected'));
+    }
+    reply(null, { ok: true, id: `prod-${source}` });
+  } else if (event === 'create-transport') {
     reply(null, { ok: true, params: { id: `t-${(payload as { direction: string }).direction}` } });
   } else {
     reply(null, { ok: true });
@@ -313,8 +336,30 @@ async function upAndRunning(host: ReturnType<typeof makeCallHost>) {
   releaseLoad();
   await vi.advanceTimersByTimeAsync(0);
   expect(host.transportUp).toHaveBeenCalled();
-  return s;
+  return Object.assign(s, { sfu });
 }
+
+it.each([
+  ['cannot-consume', 'unsupported'],
+  ['timeout', 'failed'],
+])('отказ %s на экране доходит до плитки как %s', async (error, state) => {
+  const host = makeCallHost();
+  const s = await upAndRunning(host);
+  s.handlers['peer-joined']({ peerId: 'b', name: 'Боря' });
+  s.handlers['new-producer']({
+    peerId: 'b',
+    producer: { source: 'screen', kind: 'video', id: 'pb' },
+  });
+  answer = (event, payload, reply) => {
+    if (event !== 'consume') serverSaysOk(event, payload, reply);
+    else if (error === 'timeout') reply(new Error('timeout'));
+    else reply(null, { ok: false, error });
+  };
+  s.sfu.watch?.('b');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.setTileWatch).toHaveBeenLastCalledWith('b', state);
+  expect(host.transportLost).not.toHaveBeenCalled();
+});
 
 /** Сокет оборвался и вернулся той же сессией. */
 async function blip(s: FakeSocket) {
@@ -414,6 +459,32 @@ describe('обрыв сигналинга посреди звонка', () => {
     );
   });
 
+  it('старый снимок не заменяет новый экран, пока ждали микрофон', async () => {
+    const s = await upAndRunning(makeCallHost());
+    const screen = { id: 'old', kind: 'video', source: 'screen' };
+    const mic = { id: 'mic', kind: 'audio', source: 'mic' };
+    const ids: string[] = [];
+    let release!: Reply;
+    answer = (event, payload, reply) => {
+      if (event === 'snapshot')
+        reply(null, { ok: true, peers: [{ peerId: 'b', name: 'Боря', producers: [mic, screen] }] });
+      else if (event === 'consume') {
+        const { producerId } = payload as { producerId: string };
+        ids.push(producerId);
+        if (producerId === 'mic') release = reply;
+        else reply(null, { ok: false, error: 'cannot-consume' });
+      } else serverSaysOk(event, payload, reply);
+    };
+    await blip(s);
+    s.handlers['producer-closed']({ producerId: 'old', peerId: 'b' });
+    s.handlers['new-producer']({ peerId: 'b', producer: { ...screen, id: 'new' } });
+    release(null, { ok: false, error: 'no-producer' });
+    await vi.advanceTimersByTimeAsync(0);
+    s.sfu.watch!('b');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ids).toEqual(['mic', 'new']);
+  });
+
   it('дорожку, на которую уже подписываемся, снимок второй раз не подписывает', async () => {
     const host = makeCallHost();
     const s = await upAndRunning(host);
@@ -447,3 +518,211 @@ describe('обрыв сигналинга посреди звонка', () => {
     expect(host.attachRemoteAudio).toHaveBeenCalledTimes(1);
   });
 });
+
+it('восстановление сверяет спрос на экран, устаревшее событие не будит sender', async () => {
+  const track = { kind: 'video', readyState: 'live', getSettings: () => ({ height: 1440 }) };
+  const host = Object.assign(makeCallHost(), {
+    videoTrack: () => track,
+    screenOn: () => true,
+    screenProfile: () => ({ height: 1440, fps: 30, bitrate: 8e6 }),
+    screenDegradation: () => 'maintain-resolution',
+  });
+  const s = await upAndRunning(host);
+  const producerId = 'prod-screen';
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(setScreenParameters).not.toHaveBeenCalledWith(
+    expect.objectContaining({ encodings: [expect.objectContaining({ active: false })] }),
+  );
+  answer = (event, payload, reply) =>
+    event === 'snapshot'
+      ? reply(null, { ok: true, peers: [], demand: [{ producerId, revision: 2, needed: false }] })
+      : serverSaysOk(event, payload, reply);
+  s.recovered = true;
+  s.handlers.connect();
+  await vi.advanceTimersByTimeAsync(1500);
+  s.handlers['screen-demand']({ producerId, revision: 1, needed: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(setScreenParameters.mock.lastCall?.[0].encodings[0].active).toBe(false);
+  s.handlers['screen-demand']({ producerId, revision: 3, needed: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(setScreenParameters.mock.lastCall?.[0].encodings[0].active).toBe(true);
+});
+
+it.each(['продолжение', 'остановка', 'быстрое восстановление'])(
+  'после потери ответа на produce сверяем экран с текущим выбором — %s',
+  async (scenario) => {
+    const keepSharing = scenario !== 'остановка';
+    const track = { kind: 'video', readyState: 'live', getSettings: () => ({ height: 1080 }) };
+    let sharing = false;
+    const host = Object.assign(makeCallHost(), {
+      videoTrack: () => (sharing ? track : null),
+      screenOn: () => sharing,
+      screenProfile: () => ({ height: 1080, fps: 30, bitrate: 5e6 }),
+      screenDegradation: () => 'maintain-resolution',
+      screenFailed: vi.fn(() => {
+        sharing = false;
+      }),
+    });
+    const s = await upAndRunning(host);
+    sharing = true;
+    let loseAck!: Reply;
+    answer = (event, payload, reply) => {
+      if (event === 'produce') loseAck = reply;
+      else serverSaysOk(event, payload, reply);
+    };
+    s.sfu.publishScreen();
+    await vi.advanceTimersByTimeAsync(0);
+    s.connected = false;
+    s.handlers.disconnect();
+    loseAck(new Error('socket has been disconnected'));
+    if (scenario !== 'быстрое восстановление') await vi.advanceTimersByTimeAsync(0);
+    expect(host.screenFailed).not.toHaveBeenCalled();
+    if (!keepSharing) {
+      sharing = false;
+      s.sfu.unpublishScreen();
+    }
+    const closed = vi.fn();
+    answer = (event, payload, reply) => {
+      if (event === 'close-producer') closed(payload);
+      if (event === 'snapshot')
+        return reply(null, {
+          ok: true,
+          peers: [],
+          demand: [
+            { producerId: keepSharing ? 'prod-screen' : 'orphan', revision: 0, needed: false },
+          ],
+        });
+      serverSaysOk(event, payload, reply);
+    };
+    s.connected = true;
+    s.recovered = true;
+    s.handlers.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.screenFailed).not.toHaveBeenCalled();
+    expect(produced.includes('screen')).toBe(keepSharing);
+    if (keepSharing) expect(closed).not.toHaveBeenCalled();
+    else expect(closed).toHaveBeenCalledWith({ producerId: 'orphan' });
+    expect(host.transportLost).not.toHaveBeenCalled();
+  },
+);
+
+it('после обрыва завершаем отменённую подписку на сервере', async () => {
+  vi.stubGlobal('MediaStream', class {});
+  try {
+    const s = await upAndRunning(makeCallHost());
+    const producer = { id: 'pb', kind: 'video', source: 'screen' };
+    let active = false;
+    let loseClose = true;
+    answer = (event, payload, reply) => {
+      if (event === 'snapshot') {
+        return reply(null, {
+          ok: true,
+          peers: [{ peerId: 'b', name: 'B', producers: [producer] }],
+        });
+      }
+      if (event === 'consume') {
+        return reply(null, {
+          ok: true,
+          consumer: {
+            ...producer,
+            id: 'c',
+            producerId: producer.id,
+            rtpParameters: {},
+          },
+        });
+      }
+      if (event === 'resume') active = true;
+      if (event === 'close-consumer') {
+        if (loseClose) return reply(new Error('socket has been disconnected'));
+        active = false;
+      }
+      serverSaysOk(event, payload, reply);
+    };
+    s.handlers['peer-joined']({ peerId: 'b', name: 'B' });
+    s.handlers['new-producer']({ peerId: 'b', producer });
+    s.sfu.watch!('b');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(active).toBe(true);
+    s.sfu.unwatch!('b');
+    await vi.advanceTimersByTimeAsync(0);
+    loseClose = false;
+    await blip(s);
+    expect(s.asked).toContain('snapshot');
+    expect(active).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['send', 'recv', 'exception'])(
+  'неудачная пересборка вызывает повторный вход при отказе %s',
+  async (failure) => {
+    const { Device } = await import('mediasoup-client');
+    const recv = fakeTransport('t-recv');
+    const spy = vi
+      .spyOn(Device.prototype, 'createRecvTransport')
+      .mockReturnValueOnce(
+        recv as unknown as ReturnType<typeof Device.prototype.createRecvTransport>,
+      );
+    try {
+      const host = makeCallHost();
+      await upAndRunning(host);
+      const closed: string[] = [];
+      if (failure === 'exception')
+        spy.mockImplementationOnce(() => {
+          throw new Error('device failed');
+        });
+      answer = (event, payload, reply) => {
+        if (event === 'close-transport')
+          closed.push((payload as { transportId: string }).transportId);
+        if (
+          event === 'restart-ice' ||
+          (event === 'create-transport' && (payload as { direction: string }).direction === failure)
+        ) {
+          return reply(null, { ok: false, error: 'transport-failed' });
+        }
+        serverSaysOk(event, payload, reply);
+      };
+      recv.connectionState = 'failed';
+      recv.handlers.connectionstatechange('failed');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(host.transportLost).toHaveBeenCalledOnce();
+      expect(host.transportLost).toHaveBeenCalledWith('lost');
+      if (failure !== 'send') expect(closed.filter((id) => id === 't-send')).toHaveLength(2);
+    } finally {
+      spy.mockRestore();
+    }
+  },
+);
+
+it.each([false, true])(
+  'снимок снимает пропавшее предложение и сохраняет более новое, замена %s',
+  async (replaced) => {
+    const host = makeCallHost();
+    const s = await upAndRunning(host);
+    const old = { source: 'screen', kind: 'video', id: 'old' };
+    s.handlers['peer-joined']({ peerId: 'b', name: 'Боря' });
+    s.handlers['new-producer']({ peerId: 'b', producer: old });
+    let respond!: Reply;
+    answer = (event, payload, reply) => {
+      if (event === 'snapshot') respond = reply;
+      else serverSaysOk(event, payload, reply);
+    };
+    await blip(s);
+    if (replaced) s.handlers['new-producer']({ peerId: 'b', producer: { ...old, id: 'new' } });
+    respond(null, {
+      ok: true,
+      peers: [{ peerId: 'b', name: 'Боря', producers: replaced ? [old] : [] }],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.setTileWatch).toHaveBeenLastCalledWith('b', replaced ? 'offered' : null);
+    const ids: string[] = [];
+    answer = (event, payload, reply) => {
+      if (event === 'consume') ids.push((payload as { producerId: string }).producerId);
+      reply(null, { ok: false, error: 'no-producer' });
+    };
+    s.sfu.watch!('b');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ids).toEqual(replaced ? ['new'] : []);
+  },
+);

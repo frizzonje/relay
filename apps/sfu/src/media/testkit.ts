@@ -51,6 +51,7 @@ export class FakeProducer extends Emitter {
 
 class FakeConsumer extends Emitter {
   readonly id = nextId('consumer');
+  readonly observer = new Emitter();
   paused: boolean;
   preferred: unknown;
   /** Consumer закрылся под руками (producer ушёл между consume и resume). */
@@ -64,21 +65,29 @@ class FakeConsumer extends Emitter {
   ) {
     super();
     this.paused = paused;
+    this.on('transportclose', () => this.close());
+    this.on('producerclose', () => this.close());
   }
 
   async resume(): Promise<void> {
     if (this.failResume) throw new Error('consumer closed');
+    if (!this.paused) return;
     this.paused = false;
+    this.observer.fire('resume');
   }
 
   async pause(): Promise<void> {
     if (this.failResume) throw new Error('consumer closed');
+    if (this.paused) return;
     this.paused = true;
+    this.observer.fire('pause');
   }
 
   closed = false;
   close(): void {
+    if (this.closed) return;
     this.closed = true;
+    this.observer.fire('close');
   }
 
   async setPreferredLayers(layers: unknown): Promise<void> {
@@ -315,7 +324,10 @@ export class FakeIo {
 
   /** Рассылка от имени сервера (`server.to(room)`); room может быть и id сокета. */
   to(room: string) {
-    return { emit: (event: string, data?: unknown) => this.deliver(room, event, data) };
+    const target = (except?: string) => ({
+      emit: (event: string, data?: unknown) => this.deliver(room, event, data, except),
+    });
+    return { ...target(), except: target };
   }
 
   addToRoom(room: string, id: string): void {

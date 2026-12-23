@@ -5,10 +5,20 @@ import {
   meshScreenEncoding,
   parseSetup,
   resolveProfile,
+  screenTransport,
+  screenProbe,
   setupBitrate,
   sfuScreenEncodings,
   type ProfileInput,
 } from './screen-profile';
+
+it('профиль зависит от режима и адреса комнаты, а не от количества зрителей', () => {
+  const dm = 'voice:dm-0123456789abcdef01234567';
+  expect(screenTransport('p2p', dm)).toBe('call');
+  expect(screenTransport('p2p', 'voice:болталка')).toBe('mesh');
+  expect(screenTransport('sfu', dm)).toBe('sfu');
+  expect(screenTransport('p2p', null)).toBe('mesh');
+});
 
 const base: ProfileInput = {
   mode: 'quality',
@@ -196,4 +206,55 @@ describe('кодировки', () => {
       meshScreenEncoding({ height: 800, fps: 60, bitrate: 4_000_000 }, 1440).scaleResolutionDownBy,
     ).toBe(1.8);
   });
+});
+it('проверяет кодек на реальном кадре с учётом масштаба и частоты', () => {
+  const p = { height: 1440, fps: 60, bitrate: 13_000_000 };
+  expect(screenProbe(p, { width: 1280, height: 800, frameRate: 30 })).toEqual({
+    width: 1280,
+    height: 800,
+    framerate: 30,
+    bitrate: 3_500_000,
+  });
+  expect(screenProbe(p, { width: 3840, height: 1600, frameRate: 120 })).toMatchObject({
+    width: 3456,
+    height: 1440,
+    framerate: 60,
+  });
+  expect(screenProbe(p, {})).toEqual({
+    width: 2560,
+    height: 1440,
+    framerate: 60,
+    bitrate: 13_000_000,
+  });
+});
+it('один поток личного звонка ограничен владельцем, групповой — ещё и транспортом', () => {
+  const call = { ...withSetup('fps', 1440, 60), transport: 'call' as const };
+  expect(resolveProfile(call)).toEqual({ height: 1440, fps: 60, bitrate: 13_000_000 });
+  expect(resolveProfile({ ...call, maxHeight: 1080, maxBitrate: 6_000_000 })).toEqual({
+    height: 1080,
+    fps: 60,
+    bitrate: 6_000_000,
+  });
+  expect(resolveProfile({ ...call, transport: 'mesh' })).toEqual({
+    height: 720,
+    fps: 60,
+    bitrate: 4_000_000,
+  });
+});
+it.each([
+  [1080, 8_500_000],
+  [1440, 13_000_000],
+])('Плавность %ip60: бюджет основного потока и ограничение захватом', (height, bitrate) => {
+  const input = withSetup('fps', height, 60);
+  expect(resolveProfile(input).bitrate).toBe(bitrate);
+  const capped = resolveProfile({ ...input, maxBitrate: 9_000_000 });
+  expect(capped.bitrate).toBe(Math.min(bitrate, 9_000_000));
+  expect(sfuScreenEncodings(capped, 800, 30)[1].maxBitrate).toBe(3_500_000);
+});
+it('для 1440p60 SFU отправляет до 14,5 Мбит/с, личный звонок — до 13', () => {
+  const p = resolveProfile(withSetup('fps', 1440, 60));
+  expect(sfuScreenEncodings(p, 1440, 60).map((layer) => layer.maxBitrate)).toEqual([
+    1_500_000, 13_000_000,
+  ]);
+  expect(meshScreenEncoding(p, 1440, 60).maxBitrate).toBe(13_000_000);
 });

@@ -123,6 +123,8 @@ export function announcedIp(): string | undefined {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? host : undefined;
 }
 
+export const INITIAL_OUTGOING_BITRATE = 1_000_000;
+
 export function webRtcTransportOptions(
   webRtcServer: types.WebRtcServer,
 ): types.WebRtcTransportOptions {
@@ -133,6 +135,6 @@ export function webRtcTransportOptions(
     // mediasoup ходить не умеет, так что это его единственная страховка.
     enableTcp: true,
     preferUdp: true,
-    initialAvailableOutgoingBitrate: 1_000_000,
+    initialAvailableOutgoingBitrate: INITIAL_OUTGOING_BITRATE,
   };
 }

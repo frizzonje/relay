@@ -50,48 +50,49 @@ const SCREEN_CHANNELS: Record<string, string> = { stereo: '1', 'sprop-stereo': '
  */
 export function boostAudioBitrate(sdp: string | undefined): string | undefined {
   if (!sdp) return sdp;
-  const out: string[] = [];
-  let section: string[] = [];
   let audioSeen = 0;
-  const flush = () => {
-    if (section[0]?.startsWith('m=audio')) {
-      const channels = audioSeen === 0 ? VOICE_CHANNELS : SCREEN_CHANNELS;
-      out.push(...tuneOpus(section, { ...OPUS_FMTP_COMMON, ...channels }));
-      audioSeen++;
-    } else {
-      out.push(...section);
-    }
-    section = [];
-  };
-  for (const line of sdp.split('\r\n')) {
-    if (line.startsWith('m=')) flush();
-    section.push(line);
-  }
-  flush();
-  return out.join('\r\n');
+  return tuneSections(sdp, 'audio', /^a=rtpmap:(\d+) opus\/\d+/i, () => ({
+    ...OPUS_FMTP_COMMON,
+    ...(audioSeen++ === 0 ? VOICE_CHANNELS : SCREEN_CHANNELS),
+  }));
 }
 
-/** Opus одной m-линии: fmtp обновить на месте, недостающий — дописать. */
-function tuneOpus(lines: string[], params: Record<string, string>): string[] {
-  // Payload-типы opus и индекс их rtpmap-строки (чтобы вставить fmtp при нужде)
-  const opusPts = new Map<string, number>();
+/** Payload type может повториться в другой m-линии, параметры меняем только в своей. */
+function tuneSections(
+  sdp: string,
+  kind: 'audio' | 'video',
+  codec: RegExp,
+  params: () => Record<string, string>,
+): string {
+  return sdp
+    .split(/\r\n(?=m=)/)
+    .map((section) => {
+      if (!section.startsWith(`m=${kind} `)) return section;
+      return tuneFmtp(section.split('\r\n'), codec, params()).join('\r\n');
+    })
+    .join('\r\n');
+}
+
+/** fmtp обновить на месте, недостающий — дописать сразу после rtpmap. */
+function tuneFmtp(lines: string[], codec: RegExp, params: Record<string, string>): string[] {
+  const payloads = new Map<string, number>();
   lines.forEach((l, i) => {
-    const m = l.match(/^a=rtpmap:(\d+) opus\/\d+/i);
-    if (m) opusPts.set(m[1], i);
+    const m = l.match(codec);
+    if (m) payloads.set(m[1], i);
   });
-  if (!opusPts.size) return lines;
+  if (!payloads.size) return lines;
 
   const seen = new Set<string>();
   const out = lines.map((l) => {
     const m = l.match(/^a=fmtp:(\d+) (.*)$/);
-    if (!m || !opusPts.has(m[1])) return l;
+    if (!m || !payloads.has(m[1])) return l;
     seen.add(m[1]);
     return `a=fmtp:${m[1]} ${mergeFmtp(m[2], params)}`;
   });
 
   // Кодекам без fmtp дописываем строку сразу после rtpmap (с конца, чтобы
   // индексы не съезжали)
-  const missing = [...opusPts.entries()].filter(([pt]) => !seen.has(pt));
+  const missing = [...payloads.entries()].filter(([pt]) => !seen.has(pt));
   missing.sort((a, b) => b[1] - a[1]);
   const fresh = Object.entries(params)
     .map(([k, v]) => `${k}=${v}`)
@@ -111,33 +112,15 @@ function mergeFmtp(existing: string, ours: Record<string, string>): string {
   return [...params.entries()].map(([k, v]) => (v === '' ? k : `${k}=${v}`)).join(';');
 }
 
-/**
- * Дописывает x-google-start/min/max-bitrate в fmtp видеокодеков (VP8/VP9/H264/
- * H265/AV1). Аудио и уже размеченные строки не трогаются. undefined → undefined.
- */
-export function boostVideoBitrate(sdp: string | undefined): string | undefined {
+export function boostVideoBitrate(
+  sdp: string | undefined,
+  maxKbps = SDP_MAX_BITRATE_KBPS,
+  minKbps = SDP_MIN_BITRATE_KBPS,
+): string | undefined {
   if (!sdp) return sdp;
-  const lines = sdp.split('\r\n');
-  const videoPts = new Set<string>();
-  for (const l of lines) {
-    const m = l.match(/^a=rtpmap:(\d+) (VP8|VP9|H264|H265|AV1)\b/i);
-    if (m) videoPts.add(m[1]);
-  }
-  if (!videoPts.size) return sdp;
-  const extra =
-    ';x-google-start-bitrate=' +
-    SDP_START_BITRATE_KBPS +
-    ';x-google-min-bitrate=' +
-    SDP_MIN_BITRATE_KBPS +
-    ';x-google-max-bitrate=' +
-    SDP_MAX_BITRATE_KBPS;
-  return lines
-    .map((l) => {
-      const m = l.match(/^a=fmtp:(\d+) /);
-      if (m && videoPts.has(m[1]) && !l.includes('x-google-start-bitrate')) {
-        return l + extra;
-      }
-      return l;
-    })
-    .join('\r\n');
+  return tuneSections(sdp, 'video', /^a=rtpmap:(\d+) (?:VP8|VP9|H264|H265|AV1)\b/i, () => ({
+    'x-google-start-bitrate': String(Math.min(SDP_START_BITRATE_KBPS, maxKbps)),
+    'x-google-min-bitrate': String(Math.min(minKbps, maxKbps)),
+    'x-google-max-bitrate': String(maxKbps),
+  }));
 }

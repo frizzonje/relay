@@ -68,7 +68,32 @@ export function worseUplink(a: UplinkStatus, b: UplinkStatus): UplinkStatus {
 }
 
 /** Поля отчёта, которые нам интересны. В типах браузера их нет — они опциональны везде. */
-interface StatsRecord {
+export interface LayerCounters {
+  active?: boolean;
+  frameHeight?: number;
+  framesPerSecond?: number;
+  framesEncoded?: number;
+  bytesSent?: number;
+  totalEncodeTime?: number;
+  ssrc?: number;
+  rid?: string;
+}
+
+export function layerKey(row: LayerCounters, id: string): string {
+  return row.ssrc != null || row.rid ? `${row.ssrc ?? ''}/${row.rid ?? ''}` : id;
+}
+
+export function sendingLayer(current: LayerCounters, previous?: LayerCounters): boolean {
+  if (current.active === false || !current.frameHeight) return false;
+  // FPS и размер могут остаться от последнего кадра даже у выключенного слоя.
+  const key = current.framesEncoded != null ? 'framesEncoded' : 'bytesSent';
+  const value = current[key],
+    before = previous?.[key];
+  if (value != null && before != null && value >= before) return value > before;
+  return current.framesPerSecond == null || current.framesPerSecond > 0;
+}
+
+interface StatsRecord extends LayerCounters {
   type?: string;
   kind?: string;
   mediaType?: string;
@@ -193,10 +218,10 @@ export interface SendVideo {
   width: number;
   height: number;
   fps: number | null;
-  /** Байты всех слоёв накопленным итогом — для кбит/с за интервал. */
-  bytesSent: number;
+  /** Суммарная скорость слоёв за интервал, если известна база сравнения. */
+  kbps: number | null;
   codec: string | null;
-  /** Кодирует видеокарта (`powerEfficientEncoder`); null — движок не говорит. */
+  /** Признак энергоэффективности (`powerEfficientEncoder`); null — движок не говорит. */
   hardware: boolean | null;
   limit: UplinkStatus;
 }
@@ -206,16 +231,46 @@ export interface SendVideo {
  * показывать надо верхний из тех, что реально идут: слой, который движок
  * выключил под нагрузкой, в отчёте есть, но кадров в нём нет.
  */
-export function readSendVideo(report: RTCStatsReport): SendVideo | null {
+export function createSendSampler() {
+  let previous = new Map<string, LayerCounters>();
+  let lastAt: number | undefined;
+  return {
+    read(report: RTCStatsReport, now = Date.now()) {
+      const next = new Map<string, LayerCounters>();
+      const send = readSendVideo(report, previous, next, lastAt == null ? 0 : now - lastAt);
+      lastAt = now;
+      previous = next;
+      return send;
+    },
+    reset() {
+      previous.clear();
+      lastAt = undefined;
+    },
+  };
+}
+
+function readSendVideo(
+  report: RTCStatsReport,
+  previous: Map<string, LayerCounters>,
+  next: Map<string, LayerCounters>,
+  interval: number,
+): SendVideo | null {
   let top: StatsRecord | null = null;
-  let bytesSent = 0;
+  let delta: number | null = 0;
   let limit: UplinkStatus = 'ok';
-  report.forEach((raw) => {
+  report.forEach((raw, id) => {
     const r = raw as StatsRecord;
     if (r.type !== 'outbound-rtp' || (r.kind ?? r.mediaType) !== 'video') return;
-    bytesSent += r.bytesSent ?? 0;
     limit = worseUplink(limit, limitReason(r.qualityLimitationReason));
-    if (!r.frameHeight) return;
+    const key = layerKey(r, id);
+    const before = previous.get(key);
+    next.set(key, r);
+    // Даже у замершего слоя обновляем базу. Суммируем только прирост
+    // одного и того же SSRC, иначе новый слой принесёт всю историю.
+    const bytes = before?.bytesSent;
+    if (r.bytesSent == null || bytes == null || r.bytesSent < bytes) delta = null;
+    else if (delta !== null) delta += r.bytesSent - bytes;
+    if (!r.frameHeight || !sendingLayer(r, before)) return;
     if (!top || r.frameHeight > (top.frameHeight ?? 0)) top = r;
   });
   const best = top as StatsRecord | null;
@@ -227,7 +282,7 @@ export function readSendVideo(report: RTCStatsReport): SendVideo | null {
     width: best.frameWidth ?? 0,
     height: best.frameHeight ?? 0,
     fps: best.framesPerSecond != null ? Math.round(best.framesPerSecond) : null,
-    bytesSent,
+    kbps: delta === null ? null : kbps(delta, 0, interval),
     codec: mime ? (mime.split('/')[1]?.toUpperCase() ?? null) : null,
     hardware: typeof best.powerEfficientEncoder === 'boolean' ? best.powerEfficientEncoder : null,
     limit,

@@ -47,6 +47,17 @@ describe('вкладка «Трансляция»: предел движка', (
     host.remove();
   });
 
+  it('отделяет лимит групповых каналов от личных звонков', async () => {
+    expect(await render()).toContain('In group channels without a media server');
+  });
+
+  it('обе карточки указывают потолок основного потока', async () => {
+    isWebKit.mockReturnValue(false);
+    const text = await render();
+    expect(text.match(/main stream/g)).toHaveLength(2);
+    expect(text).toContain('8.0 Mbit/s');
+  });
+
   it('WebKit: пояснение с размером экрана и пометка у режима, который выше предела', async () => {
     isWebKit.mockReturnValue(true);
     const out = await render();

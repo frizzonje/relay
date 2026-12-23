@@ -7,7 +7,7 @@ vi.mock('@/lib/prefs', () => ({
 }));
 
 import { useVoiceStore } from '@/stores/voice';
-import { addTile, initTiles, removeTile } from './tiles';
+import { addTile, initTiles, removeTile, setTileWatch } from './tiles';
 
 /**
  * Громкость собеседника — настройка человека, она едет с ним с сервера на все
@@ -45,4 +45,18 @@ describe('saved peer volume', () => {
     expect(tile.volume).toBe(1);
     expect(tile.screenVolume).toBe(1);
   });
+});
+
+it('сохраняет отказ при обновлении плитки и снимает при конце трансляции', () => {
+  initTiles({ dropAudio: vi.fn(), setGain: vi.fn(), focusChanged: vi.fn(), viewChanged: vi.fn() });
+  addTile('viewer', 'Аня', null, false);
+  const state = () => useVoiceStore.getState().tiles.find((t) => t.id === 'viewer')?.watch;
+  setTileWatch('viewer', 'unsupported');
+  addTile('viewer', 'Аня', {} as MediaStream, false);
+  expect(state()).toBe('unsupported');
+  setTileWatch('viewer', 'starting');
+  expect(state()).toBe('starting');
+  setTileWatch('viewer', null);
+  expect(state()).toBeUndefined();
+  removeTile('viewer');
 });

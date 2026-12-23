@@ -1,7 +1,9 @@
+import { isCallRoom } from '@relay/shared';
+
 /**
  * Профили трансляции экрана: что снимать, сколько слать и какими слоями.
  *
- * Лист без состояния и зависимостей — всё, что зависит от человека (режим,
+ * Модуль без состояния — всё, что зависит от человека (режим,
  * разрешение и кадры каждого режима), от владельца (потолки инсталляции) и от транспорта,
  * приходит аргументами. Поэтому одна и та же таблица кормит и захват
  * (`camera.ts`), и оба транспорта, и тесты.
@@ -57,10 +59,19 @@ export interface ProfileInput {
   mode: ScreenMode;
   /** Выбор человека под каждый режим (вкладка «Трансляция»). */
   setups: Readonly<Record<ScreenMode, ScreenSetup>>;
-  transport: 'mesh' | 'sfu';
+  transport: 'mesh' | 'sfu' | 'call';
   /** Потолки инсталляции: `voice.screenMaxHeight` и `voice.screenBitrateKbps`. */
   maxHeight: number;
   maxBitrate: number;
+}
+
+/** У подсказки режима и отправителя должен быть общий предел. */
+export function screenTransport(
+  via: 'sfu' | 'p2p' | null,
+  room: string | null,
+): ProfileInput['transport'] {
+  if (via === 'sfu') return 'sfu';
+  return room && isCallRoom(room) ? 'call' : 'mesh';
 }
 
 /** `1440p30` — так выбор хранится в браузере (и так его писали прежние версии). */
@@ -220,6 +231,22 @@ export function meshScreenEncoding(
     maxBitrate: fitBitrate(profile, full, trackFps),
     maxFramerate: profile.fps,
     scaleResolutionDownBy: fitScale(trackHeight, profile.height),
+  };
+}
+
+export function screenProbe(profile: ScreenProfile, settings: MediaTrackSettings) {
+  const source = settings.height || profile.height;
+  const height = Math.min(source, profile.height);
+  const framerate = Math.min(settings.frameRate || profile.fps, profile.fps);
+  return {
+    width: Math.round(
+      settings.width && settings.height
+        ? settings.width / fitScale(source, profile.height)
+        : (height * 16) / 9,
+    ),
+    height,
+    framerate,
+    bitrate: fitBitrate(profile, height, framerate),
   };
 }
 

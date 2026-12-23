@@ -19,7 +19,7 @@ import {
 import { useAudioUnlockStore } from '@/stores/audio-unlock';
 import { useVoiceStore, type TileNet, type TileSend, type VoiceTile } from '@/stores/voice';
 import { useDismiss } from '@/lib/use-dismiss';
-import { useT } from '@/lib/i18n';
+import { useLocale, useT } from '@/lib/i18n';
 import type { MessageKey } from '@/lib/i18n';
 
 // WebKit (Safari/WKWebView) до сих пор отдаёт Fullscreen API только под
@@ -44,10 +44,8 @@ const LETTERBOX_TOLERANCE = 0.04;
 // Сколько размер плитки трансляции должен простоять, прежде чем по нему сменят слой.
 const VIEW_SETTLE_MS = 300;
 
-// Сколько ждём первый кадр трансляции молча. Обычно он приходит за секунду-две;
-// дольше — уже не «грузится», и зрителю надо сказать, что дело в сети, а не в
-// кнопке, которую он нажал.
-const STREAM_SLOW_MS = 8000;
+// Отсчёт начинается после подтверждения resume, только на видимой плитке.
+const FIRST_FRAME_MS = 12_000;
 
 // Выше 200% ползунок физически «тормозит»: 200 единиц драга дают только 100%
 // прироста (вместо 1:1) — тот же путь мышкой требует вдвое больше усилия,
@@ -284,25 +282,95 @@ function AmbientWash({ videoRef }: { videoRef: React.RefObject<HTMLVideoElement 
   );
 }
 
-/**
- * Обложка чужой трансляции до первого кадра. Сначала — предложение посмотреть
- * (поток не идёт, пока зритель не попросит), после нажатия — загрузка, пока не
- * придёт картинка. Без неё зритель после нажатия секунду-другую смотрел на ту же
- * аватарку или на чёрный кадр и не понимал, сработало ли вообще.
- */
-function StreamCover({ tile, phase }: { tile: VoiceTile; phase: 'offered' | 'loading' }) {
-  const t = useT();
-  const loading = phase === 'loading';
-  const [slow, setSlow] = useState(false);
+type CoverPhase = 'offered' | 'loading' | 'unsupported' | 'failed';
+
+// Живой трек ещё не означает, что декодер показал кадр. Привязываем
+// подтверждение к дорожке и попытке, не требуя движения на статичном экране.
+function useStreamCover(
+  { id, watch, stream, state, isLocal }: VoiceTile,
+  videoRef: React.RefObject<HTMLVideoElement | null>,
+  track: MediaStreamTrack | null,
+  hidden: boolean,
+) {
+  const active = !isLocal && (watch === 'starting' || watch === 'watching');
+  const [presented, setPresented] = useState<MediaStreamTrack | null>(null);
+  const [timeout, setTimeoutFailure] = useState<{ track: MediaStreamTrack | null } | null>(null);
 
   useEffect(() => {
-    if (!loading) {
-      setSlow(false);
-      return;
+    // unwatch снимает дорожку. Сохраняем отказ на оставшейся обложке offered.
+    if (!watch || watch === 'starting' || (track && track !== timeout?.track))
+      setTimeoutFailure(null);
+  }, [watch, track, timeout]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    setPresented(null);
+    if (!video || !active || !track || !stream?.getVideoTracks().includes(track)) return;
+    let cancelled = false;
+    const frame = () => {
+      if (!cancelled && video.srcObject === stream) setPresented(track);
+    };
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const handle = video.requestVideoFrameCallback(frame);
+      return () => {
+        cancelled = true;
+        video.cancelVideoFrameCallback?.(handle);
+      };
     }
-    const id = window.setTimeout(() => setSlow(true), STREAM_SLOW_MS);
-    return () => window.clearTimeout(id);
-  }, [loading]);
+    const loaded = () => {
+      if (video.videoWidth > 0) frame();
+    };
+    video.addEventListener('loadeddata', loaded);
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) loaded();
+    return () => video.removeEventListener('loadeddata', loaded);
+  }, [active, videoRef, stream, track]);
+
+  const waiting = active && (!track || presented !== track);
+  useEffect(() => {
+    if (!waiting || watch !== 'watching' || hidden || state || timeout) return;
+    let timer: number | undefined;
+    const restart = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      timer = window.setTimeout(() => {
+        setTimeoutFailure({ track });
+        unwatchStream(id);
+      }, FIRST_FRAME_MS);
+    };
+    restart();
+    document.addEventListener('visibilitychange', restart);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', restart);
+    };
+  }, [id, watch, waiting, hidden, state, timeout, track]);
+
+  let phase: CoverPhase | null = null;
+  if (!isLocal && watch) {
+    if (timeout) phase = 'failed';
+    else if (waiting) phase = 'loading';
+    else if (watch !== 'watching' && watch !== 'starting') phase = watch;
+  }
+
+  function start() {
+    setTimeoutFailure(null);
+    watchStream(id);
+  }
+  return { active, phase, start };
+}
+
+function StreamCover({
+  tile,
+  phase,
+  start,
+}: {
+  tile: VoiceTile;
+  phase: CoverPhase;
+  start: () => void;
+}) {
+  const t = useT();
+  const loading = phase === 'loading';
+  const failure = phase === 'unsupported' || phase === 'failed';
 
   return (
     <motion.div
@@ -327,93 +395,97 @@ function StreamCover({ tile, phase }: { tile: VoiceTile; phase: 'offered' | 'loa
         />
       )}
 
-      <div className="relative flex flex-col items-center gap-5 px-4 text-center @max-[15rem]:gap-3">
+      <div
+        className={cn(
+          'relative flex flex-col items-center px-4 text-center @max-[18rem]:px-2',
+          failure ? 'gap-2 @max-[18rem]:gap-1' : 'gap-5 @max-[18rem]:gap-3',
+        )}
+      >
         {/* На мелкой плитке аватар не влезает вместе с кнопкой — остаётся кнопка. */}
-        <div className="relative @max-[15rem]:hidden">
-          {loading && (
-            <>
-              <span
-                aria-hidden
-                className="absolute -inset-[7px] rounded-full border-[3px] border-white/10"
-              />
-              <span aria-hidden className="stream-spinner absolute -inset-[7px] rounded-full" />
-            </>
-          )}
-          <div
-            className={cn(
-              'rounded-full shadow-[0_10px_30px_rgba(0,0,0,0.5)] ring-2 transition-[box-shadow] duration-300',
-              loading ? 'ring-white/10' : 'ring-danger/80',
-            )}
-          >
-            {tile.fingerprint ? (
-              <Identicon fingerprint={tile.fingerprint} size={56} />
-            ) : (
-              <div
-                className="h-14 w-14 rounded-full"
-                style={{ background: avatarGradient(tile.name) }}
-              />
-            )}
-          </div>
-          {!loading && (
-            <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-[5px] bg-danger px-1.5 py-px font-mono text-[9px] font-bold uppercase tracking-[0.14em] text-white shadow-[0_2px_8px_rgba(0,0,0,0.45)]">
-              {t('tile.watch.live')}
-            </span>
-          )}
-        </div>
-
-        <AnimatePresence mode="wait" initial={false}>
-          {loading ? (
-            <motion.div
-              key="loading"
-              role="status"
-              initial={{ opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              className="flex max-w-[280px] flex-col items-center gap-1"
-            >
-              <span className="flex items-center gap-2 text-left text-[13px] @max-[15rem]:text-[12px] font-semibold text-white/90">
-                {/* Аватара на мелкой плитке нет — колесо встаёт рядом с подписью. */}
+        {!failure && (
+          <div className="relative @max-[18rem]:hidden">
+            {loading && (
+              <>
                 <span
                   aria-hidden
-                  className="relative hidden h-4 w-4 shrink-0 rounded-full border-[3px] border-white/10 @max-[15rem]:inline-block"
-                >
-                  <span className="stream-spinner absolute -inset-[3px] rounded-full" />
-                </span>
-                <span>
-                  {t('tile.watch.loading')}
-                  <span className="vp-dots inline-block w-[1.2em] text-left" />
-                </span>
-              </span>
-              {slow && (
-                <motion.span
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  className="text-[12px] leading-snug text-white/55 @max-[15rem]:hidden"
-                >
-                  {t('tile.watch.slow')}
-                </motion.span>
+                  className="absolute -inset-[7px] rounded-full border-[3px] border-white/10"
+                />
+                <span aria-hidden className="stream-spinner absolute -inset-[7px] rounded-full" />
+              </>
+            )}
+            <div
+              className={cn(
+                'rounded-full shadow-[0_10px_30px_rgba(0,0,0,0.5)] ring-2 transition-[box-shadow] duration-300',
+                loading ? 'ring-white/10' : 'ring-danger/80',
               )}
-            </motion.div>
-          ) : (
-            <motion.button
-              key="watch"
-              type="button"
-              initial={{ opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-              transition={{ duration: 0.2 }}
-              onClick={(e) => {
-                e.stopPropagation();
-                watchStream(tile.id);
-              }}
-              className="flex items-center gap-2 rounded-full bg-accent-strong py-2 pl-3.5 pr-[18px] text-[13px] font-bold text-bg-app shadow-[0_8px_28px_rgba(0,0,0,0.5)] outline-none transition-[transform,filter] hover:scale-[1.04] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-white/60 active:scale-[0.96]"
             >
-              <Icon name="play" className="text-[14px]" />
-              {t('tile.watch')}
-            </motion.button>
-          )}
-        </AnimatePresence>
+              {tile.fingerprint ? (
+                <Identicon fingerprint={tile.fingerprint} size={56} />
+              ) : (
+                <div
+                  className="h-14 w-14 rounded-full"
+                  style={{ background: avatarGradient(tile.name) }}
+                />
+              )}
+            </div>
+            {!loading && (
+              <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-[5px] bg-danger px-1.5 py-px font-mono text-[9px] font-bold uppercase tracking-[0.14em] text-white shadow-[0_2px_8px_rgba(0,0,0,0.45)]">
+                {t('tile.watch.live')}
+              </span>
+            )}
+          </div>
+        )}
+
+        {failure && (
+          <span
+            role="alert"
+            className="text-[13px] font-semibold leading-tight text-white/90 @max-[18rem]:text-[12px]"
+          >
+            {t(phase === 'unsupported' ? 'tile.watch.unsupported' : 'tile.watch.failed')}
+          </span>
+        )}
+        {loading ? (
+          <motion.div
+            key="loading"
+            role="status"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            className="flex max-w-[280px] flex-col items-center gap-1"
+          >
+            <span className="flex items-center gap-2 text-left text-[13px] @max-[18rem]:text-[12px] font-semibold text-white/90">
+              {/* Аватара на мелкой плитке нет — колесо встаёт рядом с подписью. */}
+              <span
+                aria-hidden
+                className="relative hidden h-4 w-4 shrink-0 rounded-full border-[3px] border-white/10 @max-[18rem]:inline-block"
+              >
+                <span className="stream-spinner absolute -inset-[3px] rounded-full" />
+              </span>
+              <span>
+                {t('tile.watch.loading')}
+                <span className="vp-dots inline-block w-[1.2em] text-left @max-[18rem]:hidden" />
+              </span>
+            </span>
+          </motion.div>
+        ) : (
+          <motion.button
+            key="watch"
+            type="button"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96 }}
+            transition={{ duration: 0.2 }}
+            onClick={(e) => {
+              e.stopPropagation();
+              start();
+            }}
+            className="flex items-center gap-2 rounded-full bg-accent-strong py-2 pl-3.5 pr-[18px] @max-[18rem]:py-1.5 text-[13px] font-bold text-bg-app shadow-[0_8px_28px_rgba(0,0,0,0.5)] outline-none transition-[transform,filter] hover:scale-[1.04] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-white/60 active:scale-[0.96]"
+          >
+            <Icon name={failure ? 'rotate-ccw' : 'play'} className="text-[14px]" />
+            {t(failure ? 'tile.watch.retry' : 'tile.watch')}
+          </motion.button>
+        )}
       </div>
     </motion.div>
   );
@@ -426,37 +498,57 @@ function StreamCover({ tile, phase }: { tile: VoiceTile; phase: 'offered' | 'loa
  */
 function SendBadge({ send }: { send: TileSend }) {
   const t = useT();
-  const parts = send.height ? [`${send.height}p`] : [];
-  if (send.fps != null) parts.push(t('tile.send.fps', { fps: send.fps }));
-  if (send.kbps != null) parts.push(t('tile.send.mbps', { mbps: (send.kbps / 1000).toFixed(1) }));
-  if (send.codec) parts.push(send.codec);
-  if (send.hardware != null) parts.push(t(send.hardware ? 'tile.send.hw' : 'tile.send.sw'));
-  // Некому отправлять — из канала не уходит ничего, и плашка не делает вид,
-  // что идёт эфир: только размер захвата и прямая пометка.
-  if (send.idle) parts.push(t('tile.send.idle'));
-  const limited = send.limit !== 'ok';
+  const locale = useLocale();
+  const limited = !send.idle && send.limit !== 'ok';
+  const picture = send.idle
+    ? t('tile.send.idle')
+    : [send.height && `${send.height}p`, send.fps != null && t('tile.send.fps', { fps: send.fps })]
+        .filter(Boolean)
+        .join(' · ');
+  const rate =
+    !send.idle && send.kbps != null
+      ? t('tile.send.mbps', {
+          mbps: (send.kbps / 1000).toLocaleString(locale, {
+            minimumFractionDigits: 1,
+            maximumFractionDigits: 1,
+          }),
+        })
+      : null;
+  const details = send.idle
+    ? t('tile.send.idle.title')
+    : [t('tile.send.title'), send.codec, send.limit !== 'ok' && t(UPLINK_PILL[send.limit].short)]
+        .filter(Boolean)
+        .join(' · ');
+
   return (
-    <div
-      title={t(
-        send.idle
-          ? 'tile.send.idle.title'
-          : limited
-            ? UPLINK_PILL[send.limit as 'cpu' | 'bandwidth'].title
-            : 'tile.send.title',
-      )}
-      className={cn(
-        'absolute right-2.5 top-2.5 z-[2] flex items-center gap-1.5 rounded-[8px] bg-black/55 px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.08em] tabular-nums backdrop-blur-[6px]',
-        limited ? 'text-warn' : 'text-text-muted',
-      )}
-    >
-      <span
+    <div className="group/send absolute right-2.5 top-2.5 z-[3]">
+      <div
+        role="img"
+        tabIndex={0}
+        aria-label={[details, picture, rate].filter(Boolean).join(' · ')}
         className={cn(
-          'h-1.5 w-1.5 rounded-full',
-          !send.idle && 'motion-safe:animate-pulse',
-          send.idle ? 'bg-text-faint' : limited ? 'bg-warn' : 'bg-danger',
+          'flex items-center gap-1.5 whitespace-nowrap rounded-[8px] bg-black/55 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums outline-none backdrop-blur-[6px] focus-visible:ring-2 focus-visible:ring-white/60',
+          limited ? 'text-warn' : 'text-text-muted',
         )}
-      />
-      {parts.join(' · ')}
+      >
+        <span
+          className={cn(
+            'h-1.5 w-1.5 rounded-full',
+            !send.idle && 'motion-safe:animate-pulse',
+            send.idle ? 'bg-text-faint' : limited ? 'bg-warn' : 'bg-danger',
+          )}
+        />
+        <span>
+          {picture}
+          {rate && <span className="@max-[18rem]:hidden"> · {rate}</span>}
+        </span>
+      </div>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute right-0 top-[calc(100%+8px)] w-max max-w-[min(240px,90cqw)] rounded-lg border border-white/10 bg-bg-elev/95 px-2.5 py-2 text-[12px] text-white opacity-0 shadow-lg backdrop-blur transition-opacity group-hover/send:opacity-100 group-focus-within/send:opacity-100"
+      >
+        {details}
+      </span>
     </div>
   );
 }
@@ -512,6 +604,7 @@ export const VideoTile = memo(function VideoTile({
   // Здоровье своего аплинка — предупреждение показываем только на своей плитке.
   const uplink = useVoiceStore((s) => (tile.isLocal ? s.uplink : 'ok'));
 
+  const [track, setTrack] = useState<MediaStreamTrack | null>(null);
   const [hasVideo, setHasVideo] = useState(false);
   // Разрешение живого видео («720p») — не переводится, поэтому держим отдельно
   // от ключа качества: подпись показывает его, если оно известно.
@@ -537,15 +630,6 @@ export const VideoTile = memo(function VideoTile({
   // Своя плитка: videoOn — единственный источник истины (избегаем гонки с addtrack).
   // Чужая плитка: videoOn === false от сигнала перекрывает hasVideo (замёрзший кадр).
   const novideo = tile.isLocal ? tile.videoOn !== true : !hasVideo || tile.videoOn === false;
-  // Обложка чужой трансляции: пока зритель не нажал «Смотреть» — предложение,
-  // после — загрузка до первого кадра.
-  const cover: 'offered' | 'loading' | null = tile.isLocal
-    ? null
-    : tile.watch === 'offered'
-      ? 'offered'
-      : tile.watch === 'watching' && novideo && !outro
-        ? 'loading'
-        : null;
   // Полный экран любой природы (нативный API или CSS-фолбэк) против «крупного
   // плана» вообще — включая театр-режим внутри сцены.
   const fullscreen = isFs || cssFs;
@@ -585,14 +669,15 @@ export const VideoTile = memo(function VideoTile({
       // Поток ушёл — не держим его в элементе: иначе декодер жил бы дальше и
       // последний кадр оставался под заглушкой.
       video.srcObject = null;
+      setTrack(null);
       setHasVideo(false);
       return;
     }
 
     const refresh = () => {
-      const vt = stream
-        .getVideoTracks()
-        .find((t) => t.enabled && !t.muted && t.readyState === 'live');
+      const current = stream.getVideoTracks().find((t) => t.readyState === 'live') ?? null;
+      setTrack(current);
+      const vt = current?.enabled && !current.muted ? current : null;
       setHasVideo(!!vt);
       const h = vt?.getSettings().height;
       setVideoRes(vt && h ? `${h}p` : null);
@@ -670,17 +755,21 @@ export const VideoTile = memo(function VideoTile({
     return () => ro.disconnect();
   }, [fitContain]);
 
-  // Трансляцию, которую смотрим, медиасервер шлёт слоем по размеру плитки:
-  // в сетке хватает 720p, 1440p — тому, у кого она крупная (развернул, на весь
-  // экран, ретина). Меряем в пикселях устройства — их и видно. Свёрнутая
-  // плитка (развёрнута другая) — ноль: такую сервер не шлёт вовсе. Размер
-  // сообщаем, когда он устоялся: анимация разворота даёт десятки промежуточных,
-  // и каждый был бы запросом к серверу и сменой слоя.
+  const [collapsed, setCollapsed] = useState(false);
+  const {
+    active,
+    phase: cover,
+    start,
+  } = useStreamCover(tile, videoRef, track, !!hidden || collapsed);
+
+  // Невидимая плитка просит паузу, видимая — верхний слой. Отправляем
+  // размер после анимации, но отсчёт первого кадра останавливаем сразу.
   useEffect(() => {
     const el = tileRef.current;
-    if (tile.isLocal || tile.watch !== 'watching' || !el) return;
+    if (!active || !el) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const report = (cssHeight: number) => {
+      setCollapsed(cssHeight === 0);
       if (timer) clearTimeout(timer);
       const px = Math.round(cssHeight * (window.devicePixelRatio || 1));
       timer = setTimeout(() => reportTileView(tile.id, px), VIEW_SETTLE_MS);
@@ -691,7 +780,7 @@ export const VideoTile = memo(function VideoTile({
       ro.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [tile.id, tile.isLocal, tile.watch]);
+  }, [tile.id, active]);
 
   // Иконка кнопки полноэкранного режима отражает состояние. Слушаем и
   // webkit-префиксное событие — WebKit (Safari/WKWebView) шлёт его вместо
@@ -824,7 +913,7 @@ export const VideoTile = memo(function VideoTile({
       onClick={() => toggleFocus(tile.id)}
       onContextMenu={onContextMenu}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
           e.preventDefault();
           toggleFocus(tile.id);
         }
@@ -833,7 +922,7 @@ export const VideoTile = memo(function VideoTile({
       tabIndex={0}
       aria-label={t(focused ? 'tile.collapse' : 'tile.expand', { name: tile.name })}
       className={cn(
-        'group relative aspect-video cursor-zoom-in overflow-hidden rounded-[11px] border border-line bg-media outline-none transition-[border-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-line-strong',
+        '@container group relative aspect-video cursor-zoom-in overflow-hidden rounded-[11px] border border-line bg-media outline-none transition-[border-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-line-strong',
         // Своя плитка — чуть более светлая рамка (раздел 02 референса).
         tile.isLocal && !speaking && 'border-[1.5px] border-[rgba(215,219,224,0.35)]',
         // «Говорит сейчас» — обводка в наш зелёный (--color-ok, #46c17f) с мягким
@@ -904,11 +993,13 @@ export const VideoTile = memo(function VideoTile({
       />
 
       <AnimatePresence>
-        {cover && <StreamCover key="stream-cover" tile={tile} phase={cover} />}
+        {cover && !outro && (
+          <StreamCover key="stream-cover" tile={tile} phase={cover} start={start} />
+        )}
       </AnimatePresence>
 
       {/* Перестать смотреть — рядом с «во весь экран», тоже по наведению */}
-      {!tile.isLocal && tile.watch === 'watching' && (
+      {active && cover !== 'failed' && (
         <button
           type="button"
           title={t('tile.unwatch')}
@@ -917,7 +1008,7 @@ export const VideoTile = memo(function VideoTile({
             e.stopPropagation();
             unwatchStream(tile.id);
           }}
-          className="absolute left-[48px] top-2.5 z-[4] grid h-[30px] w-[30px] place-items-center rounded-md bg-black/55 text-white opacity-0 transition group-hover:opacity-90 hover:!opacity-100 hover:!bg-black/85 active:scale-[0.88]"
+          className="absolute left-[48px] top-2.5 z-[4] grid h-[30px] w-[30px] place-items-center rounded-md bg-black/55 text-white opacity-0 transition group-hover:opacity-90 focus-visible:opacity-100 hover:!opacity-100 hover:!bg-black/85 active:scale-[0.88]"
         >
           <Icon name="eye-off" className="text-lg" />
         </button>
@@ -929,7 +1020,7 @@ export const VideoTile = memo(function VideoTile({
         title={t(fullscreen ? 'tile.fullscreen.exit' : 'tile.fullscreen.enter')}
         aria-label={t(fullscreen ? 'tile.fullscreen.exit.aria' : 'tile.fullscreen.enter')}
         onClick={onExpand}
-        className="absolute left-2.5 top-2.5 z-[4] grid h-[30px] w-[30px] place-items-center rounded-md bg-black/55 text-white opacity-0 transition group-hover:opacity-90 hover:!opacity-100 hover:!bg-black/85 active:scale-[0.88]"
+        className="absolute left-2.5 top-2.5 z-[4] grid h-[30px] w-[30px] place-items-center rounded-md bg-black/55 text-white opacity-0 transition group-hover:opacity-90 focus-visible:opacity-100 hover:!opacity-100 hover:!bg-black/85 active:scale-[0.88]"
       >
         <Icon name={fullscreen ? 'minimize-2' : 'maximize-2'} className="text-lg" />
       </button>
@@ -940,9 +1031,9 @@ export const VideoTile = memo(function VideoTile({
         <div className="absolute right-2.5 top-2.5 z-[2] rounded-[8px] bg-black/65 px-2.5 py-1 text-xs font-semibold text-text-dim backdrop-blur-[6px]">
           {t(tile.state)}
         </div>
-      ) : tile.isLocal && tile.screen && tile.send ? (
-        <SendBadge send={tile.send} />
-      ) : quality !== 'tile.quality.audio' ? (
+      ) : tile.isLocal && tile.screen ? (
+        tile.send && <SendBadge send={tile.send} />
+      ) : !cover && quality !== 'tile.quality.audio' ? (
         <div className="absolute right-2.5 top-2.5 z-[2] rounded-[8px] bg-black/55 px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-text-muted backdrop-blur-[6px]">
           {videoRes ?? t(quality)}
         </div>
@@ -965,7 +1056,7 @@ export const VideoTile = memo(function VideoTile({
 
       {/* Предупреждение о своём аплинке: в mesh исходящий канал — частое узкое
           место, а «палочки» показывают только входящее от собеседников. */}
-      {tile.isLocal && uplink !== 'ok' && (
+      {tile.isLocal && !tile.screen && uplink !== 'ok' && (
         <div
           title={t(UPLINK_PILL[uplink].title)}
           className="absolute bottom-2 right-2 z-[3] flex items-center gap-1 rounded-[8px] bg-warn/90 px-2 py-1 text-[11px] font-bold text-black backdrop-blur-[6px]"

@@ -1,21 +1,23 @@
 'use client';
 
-import type { SfuSource } from '@relay/shared';
+import { createScreenDemand } from './demand';
+import type { SfuSource, SfuScreenDemand } from '@relay/shared';
 import type { Device, Producer, RtpCodecCapability, Transport } from 'mediasoup-client/types';
 import type { UplinkStatus } from '@/stores/voice';
 import { setting } from '@/stores/config';
 import { SDP_START_BITRATE_KBPS } from '@/lib/voice/sdp';
 import type { TransportHost } from '../types';
-import { readSendVideo, readStats, worseUplink, type SendVideo } from '../stats';
+import { createSendSampler, readStats, worseUplink, type SendVideo } from '../stats';
 import { sfuScreenEncodings, type ScreenProfile } from '../screen-profile';
 import { createScreenTelemetry } from '../screen-telemetry';
 import { describeSender, setSenderParameters } from '../sender-params';
-import { isH264, pickScreenCodec } from './screen-codec';
+import { isH264, pickScreenCodec, screenCodecs } from './screen-codec';
 import {
   AUDIO_ENCODINGS,
   CAM_ENCODINGS,
   MIC_CODEC_OPTIONS,
   SCREEN_AUDIO_CODEC_OPTIONS,
+  SignalingError,
   type Ask,
 } from './protocol';
 
@@ -77,6 +79,9 @@ export interface PublishDeps {
 }
 
 export interface Publisher {
+  setDemand(value: SfuScreenDemand): void;
+  reconcileDemand(snapshot: SfuScreenDemand[]): void;
+  screenIdle(): boolean;
   /** Отправить всё, что есть: микрофон, звук демонстрации, видео. */
   publishLocal(): Promise<boolean>;
   /** Привести видео-producer к тому, что сейчас в видео-слоте у дирижёра. */
@@ -114,7 +119,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
   // попадает только после ответа сервера. Без этой записи обе проходили
   // проверку «уже течёт»: сервер оставлял вторую, а первая так и кодировалась
   // у нас сиротой — для экрана это двойная нагрузка на процессор и аплинк.
-  const inflight = new Map<SfuSource, Promise<boolean>>();
+  const inflight = new Map<SfuSource, { track: MediaStreamTrack; run: Promise<boolean> }>();
   // Публикация — запрос к медиасерверу, и пока он летит, роль успевают снять
   // (`closeProducer`: камеру выключили, показ остановили) или разобрать всё
   // (`closeAll`: пересборка, выход). Снятие видит только опубликованное, поэтому
@@ -128,22 +133,48 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
   // Что реально уходит с трансляции — по слоям, в серверный лог.
   const telemetry = createScreenTelemetry((event, detail) => host.diag(event, detail));
 
+  const demand = createScreenDemand(
+    () => inflight.has('screen') || inflight.has('screen-audio'),
+    (event, detail) => host.diag(event, detail),
+    (source, track) => {
+      if (
+        track.readyState === 'ended' ||
+        !host.screenOn() ||
+        producers.get(source)?.track !== track
+      )
+        return;
+      closeProducer(source);
+      // new-producer заново запустит выбранные подписки у зрителей.
+      if (source === 'screen') void syncVideo();
+      else if (host.screenAudioTrack() === track) void produce(source, track);
+    },
+  );
+  const sampler = createSendSampler();
+  function resetSample() {
+    sampler.reset();
+    telemetry.tx(null);
+  }
+
   async function produce(source: SfuSource, track: MediaStreamTrack): Promise<boolean> {
-    const pending = inflight.get(source);
-    if (pending) {
-      // Дождаться той публикации и подменить в ней дорожку — как с живой.
-      await pending;
-      const live = producers.get(source);
-      if (live && live.track !== track) await live.replaceTrack({ track }).catch(() => {});
-      return !!live;
+    const ticket = ticketOf(source);
+    // При смене окна прежняя публикация сама закроется как устаревшая.
+    // Новая проходит те же проверки дорожки и транспорта, что и первая.
+    for (let pending = inflight.get(source); pending; pending = inflight.get(source)) {
+      if (pending.track === track) return pending.run;
+      await pending.run;
+      if (ticket.epoch !== epoch || ticket.life !== (lives.get(source) ?? 0)) return false;
     }
-    const run = produceNow(source, track, ticketOf(source));
-    inflight.set(source, run);
+    const run = produceNow(source, track, ticket).catch((err) => {
+      if (err instanceof SignalingError) return false;
+      throw err;
+    });
+    inflight.set(source, { track, run });
     try {
       return await run;
     } finally {
       // Снятие роли уже могло освободить место следующей публикации.
-      if (inflight.get(source) === run) inflight.delete(source);
+      if (inflight.get(source)?.run === run) inflight.delete(source);
+      demand.settled();
     }
   }
 
@@ -158,6 +189,21 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       host.diag('sfu produce skipped', `${source} no transport`);
       return false;
     }
+    function current() {
+      if (
+        ticket.epoch !== epoch ||
+        ticket.life !== (lives.get(source) ?? 0) ||
+        track.readyState === 'ended' ||
+        !transport ||
+        transport.closed ||
+        transport !== sendTransport()
+      )
+        return false;
+      if (source === 'screen-audio') return host.screenOn() && host.screenAudioTrack() === track;
+      if (source === 'mic') return true;
+      return host.videoTrack() === track && host.screenOn() === (source === 'screen');
+    }
+    if (!current()) return false;
     if (track.kind === 'video' && !dev.canProduce('video')) {
       // Тихий отказ здесь — это и есть «звук есть, видео нет»: движок не нашёл
       // ни одного видеокодека роутера в своих send-возможностях (WebKit шлёт
@@ -165,6 +211,7 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       // консоль, и на сервер: иначе диагностируется только гаданием.
       console.error('[sfu] device cannot produce video — нет совпадающего кодека');
       host.diag('sfu no video codec', source);
+      if (source === 'screen') host.screenFailed(track);
       return false;
     }
     // Дорожка этой роли уже течёт (повторный вызов publishScreen и т.п.) —
@@ -175,31 +222,39 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       if (source === 'screen') await retuneScreen();
       return true;
     }
-    // Трансляции — аппаратный кодировщик, если он есть (см. screen-codec.ts).
-    const codec =
-      source === 'screen' ? await pickScreenCodec(dev, host.screenProfile()) : undefined;
-    // Пока движок отвечал про кодировщик, показ успели остановить: публиковать
-    // нечего, а опубликованная мёртвая дорожка висела бы у зрителей замёрзшим
-    // кадром до следующей сверки.
-    if (track.readyState === 'ended') return false;
-    if (codec) {
-      const ok = await produceWith(source, track, ticket, codec);
-      if (ok) return true;
-      // H264 не поднялся (движок передумал, отказал кодировщик) — трансляция
-      // важнее кодека: уходим, как раньше, на умолчании.
-      host.diag('sfu produce fallback', `${source} ${codec.mimeType} → default`);
+    if (source !== 'screen') return produceWith(source, track, transport, current);
+
+    const profile = host.screenProfile();
+    const settings = track.getSettings();
+    const codec = await pickScreenCodec(dev, profile, settings);
+    if (!current()) return false;
+    const { vp8, defaultCodec } = screenCodecs(dev);
+    const chosen = codec ?? defaultCodec;
+    host.diag(
+      'screen probe',
+      `${settings.width ?? '?'}x${settings.height ?? '?'}@${settings.frameRate ?? '?'} → ${chosen?.mimeType ?? 'default'}`,
+    );
+    if (await produceWith(source, track, transport, current, codec)) return true;
+    if (current() && isH264(chosen) && vp8) {
+      const fallback = defaultCodec === vp8 ? undefined : vp8;
+      host.diag(
+        'sfu produce fallback',
+        `screen ${chosen?.mimeType} → ${fallback?.mimeType ?? 'default'}`,
+      );
+      if (await produceWith(source, track, transport, current, fallback)) return true;
     }
-    return produceWith(source, track, ticket);
+    if (current()) host.screenFailed(track);
+    return false;
   }
 
   async function produceWith(
     source: SfuSource,
     track: MediaStreamTrack,
-    ticket: Ticket,
+    transport: Transport,
+    current: () => boolean,
     codec?: RtpCodecCapability,
   ): Promise<boolean> {
-    const transport = sendTransport();
-    if (!transport) return false;
+    if (!current()) return false;
     // appData уходит в `produce` на сервер — по нему остальные узнают роль
     // дорожки, а не гадают по порядку.
     const isScreen = source === 'screen';
@@ -235,28 +290,30 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
             ? { codecOptions: screenCodecOptions(host.screenProfile()) }
             : {}),
       });
-      if (ticket.epoch !== epoch) {
-        // Транспорт разобран: сервер забыл его вместе с producer'ами.
+      if (!current()) {
         producer.close();
-        return false;
-      }
-      if (ticket.life !== (lives.get(source) ?? 0) || track.readyState === 'ended') {
-        producer.close();
-        void ask('close-producer', { producerId: producer.id });
+        if (transport === sendTransport() && !transport.closed)
+          void ask('close-producer', { producerId: producer.id });
         return false;
       }
       producers.set(source, producer);
+      if (source === 'screen' || source === 'screen-audio') demand.attach(source, producer);
       // Какой кодек реально согласовали — виден в консоли обеих сторон и на
       // сервере. По нему сразу ясно, что ушло (video/VP8, video/H264…), а не
       // «producer вроде создан». Дёшево и снимает половину догадок при разборе.
       host.diag('sfu produce', `${source} ${producer.rtpParameters.codecs[0]?.mimeType ?? '?'}`);
       return true;
     } catch (err) {
+      if (err instanceof SignalingError) {
+        host.diag('sfu signaling failed', `${source} ${err.message}`);
+        if (isScreen && err.action === 'reject' && current()) host.screenFailed(track);
+        throw err;
+      }
       // Молчать здесь нельзя: не уехавший микрофон — это «я в канале, меня не
       // слышно», ровно та тишина, которую разбирают перезаходами. В нативной
       // оболочке консоли нет вовсе, так что веху обязан увидеть сервер.
       console.error(`[sfu] produce ${source} failed:`, err);
-      host.diag('sfu produce failed', `${source} ${String((err as Error)?.message ?? err)}`);
+      host.diag('sfu produce failed', `${source} ${err instanceof Error ? err.name : 'error'}`);
       return false;
     }
   }
@@ -274,11 +331,13 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
   /** Закрыть свой producer и сказать серверу — иначе он останется висеть. */
   function closeProducer(source: SfuSource) {
+    if (source === 'screen') resetSample();
     lives.set(source, (lives.get(source) ?? 0) + 1);
     inflight.delete(source);
     const producer = producers.get(source);
     if (!producer) return;
     producers.delete(source);
+    demand.drop(producer.id);
     producer.close();
     void ask('close-producer', { producerId: producer.id });
   }
@@ -299,7 +358,10 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     if (!wanted || !track) return;
     const existing = producers.get(wanted);
     if (existing) {
-      await existing.replaceTrack({ track }).catch(() => {});
+      if (existing.track !== track) {
+        if (wanted === 'screen') resetSample();
+        await existing.replaceTrack({ track }).catch(() => {});
+      }
     } else {
       await produce(wanted, track);
     }
@@ -341,6 +403,13 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
   return {
     async publishLocal() {
+      // Быстрый реконнект может опередить отказ старого transport.produce.
+      // Дожидаемся его до сверки, иначе повтор присоединится к сорванной попытке.
+      if (inflight.size) {
+        const generation = epoch;
+        await Promise.all([...inflight.values()].map(({ run }) => run));
+        if (generation !== epoch) return false;
+      }
       const stream = host.localStream();
       const screenAudio = host.screenAudioTrack();
       const mic = stream?.getAudioTracks().find((t) => t !== screenAudio) ?? null;
@@ -355,6 +424,24 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
       return micOk;
     },
 
+    setDemand: demand.setDemand,
+    reconcileDemand(snapshot) {
+      // Сервер мог принять produce, ответ на который потерян. Если показ
+      // уже остановлен, замещающей публикации не будет. Во время новой
+      // публикации id ещё неизвестен, до ack сохраняем ранний спрос.
+      const publishing = inflight.has('screen') || inflight.has('screen-audio');
+      for (const value of snapshot) {
+        const { producerId } = value;
+        if (
+          publishing ||
+          producers.get('screen')?.id === producerId ||
+          producers.get('screen-audio')?.id === producerId
+        )
+          demand.setDemand(value);
+        else void ask('close-producer', { producerId });
+      }
+    },
+    screenIdle: demand.idle,
     syncVideo,
     retuneScreen,
     closeProducer,
@@ -371,6 +458,8 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
 
     closeAll() {
       epoch += 1;
+      demand.reset();
+      resetSample();
       inflight.clear();
       producers.forEach((p) => p.close());
       producers.clear();
@@ -381,7 +470,8 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     async uplink() {
       let worst: UplinkStatus = 'ok';
       for (const producer of producers.values()) {
-        if (producer.kind !== 'video' || producer.closed) continue;
+        if (producer === producers.get('screen') || producer.kind !== 'video' || producer.closed)
+          continue;
         try {
           worst = worseUplink(worst, readStats(await producer.getStats()).uplink);
         } catch {
@@ -394,14 +484,17 @@ export function createPublisher({ host, sendTransport, device, ask }: PublishDep
     async screenSend() {
       const producer = producers.get('screen');
       if (!producer || producer.closed) {
-        telemetry.tx(null);
+        resetSample();
         return null;
       }
       try {
+        const track = producer.track;
         const report = await producer.getStats();
+        if (producers.get('screen') !== producer || track !== producer.track) return null;
         telemetry.tx(report);
-        return readSendVideo(report);
+        return sampler.read(report);
       } catch {
+        if (producers.get('screen') === producer) sampler.reset();
         return null; // закрылся между тиками
       }
     },

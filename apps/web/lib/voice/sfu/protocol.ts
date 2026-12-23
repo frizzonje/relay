@@ -29,6 +29,17 @@ export interface ClientMedia extends SfuMedia {
   transportParams: TransportOptions;
 }
 
+// Потеря ответа не говорит о поддержке кодека. Через errback транспорта
+// эта ошибка возвращается в вызывающий transport.produce().
+export class SignalingError extends Error {
+  constructor(
+    reason: string,
+    readonly action: 'recover' | 'reject',
+  ) {
+    super(reason);
+  }
+}
+
 export type ConsumerPayload = SfuConsumer<ClientMedia>;
 export type ServerEvents = SfuEvents<ClientMedia>;
 export type WelcomePayload = ServerEvents['welcome'];
@@ -42,6 +53,7 @@ export type Requests = SfuRequests<ClientMedia>;
 export type Ask = <E extends keyof Requests>(
   event: E,
   payload: Requests[E][0],
+  onError?: (reason: string) => void,
 ) => Promise<({ ok: true } & Requests[E][1]) | null>;
 
 // ─────────────────────────────────────────────────────────────────────────

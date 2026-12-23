@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { vi, describe, expect, it } from 'vitest';
 import { createScreenTelemetry, readTx } from './screen-telemetry';
 
 /** Отчёт `getStats()` — `Map` с `forEach` и `get`, как в stats.test.ts. */
@@ -25,7 +25,7 @@ function layer(rid: string, height: number, extra: Record<string, unknown> = {})
     frameWidth: Math.round((height * 16) / 10),
     frameHeight: height,
     framesPerSecond: 30,
-    bytesSent: 0,
+    bytesSent: undefined,
     targetBitrate: 6_000_000,
     qualityLimitationReason: 'none',
     encoderImplementation: 'VideoToolbox',
@@ -68,7 +68,7 @@ describe('createScreenTelemetry', () => {
       report(codec, pair, layer('r0', 720), layer('r1', 624, { qualityLimitationReason: 'cpu' })),
     );
     expect(lines).toEqual([
-      'screen tx: r0 1152x720@30 ?/6.0M | r1 998x624@30 ?/6.0M cpu | bwe 7.9M H264 VideoToolbox',
+      'screen tx: r0 1152x720@30 ?/6.0M | r1 998x624@30 ?/6.0M cpu | bwe 7.9M H264 | r0 VideoToolbox efficient=? ?ms | r1 VideoToolbox efficient=? ?ms',
     ]);
   });
 
@@ -136,4 +136,23 @@ describe('createScreenTelemetry', () => {
       'screen rx: a 2304x720@30 8.0M layer 0 H264 dropped 1 freezes 0',
     ]);
   });
+});
+
+it('screen tx: замерший слой и время кодирования по дельте кадров каждого слоя', () => {
+  const diag = vi.fn();
+  let time = 0;
+  const telemetry = createScreenTelemetry(diag, () => time);
+  const tick = (framesEncoded: number, totalEncodeTime: number) =>
+    telemetry.tx(
+      report(
+        layer('l', 720, { framesEncoded, totalEncodeTime, powerEfficientEncoder: false }),
+        layer('h', 1440, { framesEncoded: 10, totalEncodeTime: 1 }),
+      ),
+    );
+  tick(20, 1);
+  time = 7000;
+  tick(120, 1.5);
+  expect(diag.mock.lastCall?.[1]).toContain('h off');
+  expect(diag.mock.lastCall?.[1]).toContain('VideoToolbox efficient=false 5.0ms');
+  expect(diag.mock.lastCall?.[1]).not.toMatch(/Infinity|NaN/);
 });
